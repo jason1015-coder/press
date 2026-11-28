@@ -1,0 +1,25 @@
+[package]
+name = "press"
+version = "0.1.0"
+edition = "2021"
+repository = "https://github.com/jason/press"
+
+[lib]
+name = "press"
+path = "src/lib.rs"
+
+[[bin]]
+name = "presslang"
+path = "src/main.rs"
+
+[[bin]]
+name = "rho"
+path = "src/rho.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+inkwell = { version = "0.11", features = ["llvm21-1"] }
+
+[patch.crates-io]
+llvm-sys = { path = "vendor/llvm-sys" }

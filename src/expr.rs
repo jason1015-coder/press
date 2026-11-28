@@ -1,0 +1,214 @@
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Number(f64),
+    String(String),
+    Boolean(bool),
+    Null,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LetBinding {
+    pub name: String,
+    pub default: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<String>,
+    pub body: Box<Expr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl BinOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Ge => ">=",
+            BinOp::Gt => ">",
+        }
+    }
+
+    /// Precedence: higher binds tighter. All comparison operators share the
+    /// lowest precedence, additive operators are in the middle, and
+    /// multiplicative operators bind tightest. Operators are left-associative.
+    pub fn precedence(self) -> u8 {
+        match self {
+            BinOp::Mul | BinOp::Div => 2,
+            BinOp::Add | BinOp::Sub => 1,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Number(f64),
+    String(String),
+    Boolean(bool),
+    Null,
+    Variable(String),
+    Neg(Box<Expr>),
+    Let {
+        bindings: Vec<LetBinding>,
+        body: Box<Expr>,
+    },
+    FunctionDef(String, Vec<String>, Box<Expr>),
+    FunctionCall(String, Vec<Expr>),
+    IfCond(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
+    /// The standard foreign-call shape: every call into an external-language
+    /// library is written as `function(args)@lang`. The `@lang` tag is mandatory
+    /// and addresses the installed language ecosystem that implements the call.
+    ForeignCall {
+        function: String,
+        args: Vec<Expr>,
+        language: String,
+    },
+    /// Library/binding registration form. Brings a library into the project under
+    /// a named ecosystem tag. The `@lang` on a `steal{}` form names the ecosystem;
+    /// a custom command is used when there is no universal package manager.
+    Steal {
+        library: String,
+        language: String,
+        command: Option<String>,
+    },
+    Loop {
+        condition: Box<Expr>,
+        body: Box<Expr>,
+    },
+    Block(Vec<Expr>),
+    BinaryOp {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Print(Box<Expr>),
+    Update { name: String, value: Box<Expr> },
+}
+
+pub fn expr_to_string(expr: &Expr) -> String {
+    match expr {
+        Expr::Number(n) => n.to_string(),
+        Expr::String(s) => expr_to_string_str(s),
+        Expr::Boolean(b) => b.to_string(),
+        Expr::Null => "null".to_string(),
+        Expr::Variable(name) => name.clone(),
+        Expr::Neg(e) => format!("(- {})", expr_to_string(e)),
+        Expr::Let { bindings, body } => {
+            let bs = bindings
+                .iter()
+                .map(let_binding_to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("let {{{}}}; {}", bs, expr_to_string(body))
+        }
+        Expr::FunctionDef(name, params, body) => {
+            let ps = params.join(", ");
+            format!("def {}({}){{{}}}", name, ps, expr_to_string(body))
+        }
+        Expr::FunctionCall(name, args) => {
+            let as_ = args
+                .iter()
+                .map(expr_to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{}({})", name, as_)
+        }
+        Expr::IfCond(c, tb, fb) => {
+            if let Some(fb) = fb.as_ref() {
+                format!(
+                    "if ({}) {} else ({})",
+                    expr_to_string(c),
+                    expr_to_string(tb),
+                    expr_to_string(fb)
+                )
+            } else {
+                format!("if ({}) {}", expr_to_string(c), expr_to_string(tb))
+            }
+        }
+        Expr::ForeignCall {
+            function,
+            args,
+            language,
+        } => {
+            let as_ = args
+                .iter()
+                .map(expr_to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{}({})@{}", function, as_, language)
+        }
+        Expr::Steal {
+            library,
+            language,
+            command,
+        } => {
+            if let Some(cmd) = command {
+                format!("steal{{}}{}@{} \"{}\"", library, language, cmd)
+            } else {
+                format!("steal{{}}{}@{}", library, language)
+            }
+        }
+        Expr::Loop { condition, body } => format!(
+            "loop ({}) {}",
+            expr_to_string(condition),
+            expr_to_string(body)
+        ),
+        Expr::Block(block) => {
+            let items = block
+                .iter()
+                .map(expr_to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("{{{}}}", items)
+        }
+        Expr::BinaryOp { op, left, right } => {
+            format!("({} {} {})", expr_to_string(left), op.symbol(), expr_to_string(right))
+        }
+        Expr::Print(e) => format!("print({})", expr_to_string(e)),
+        Expr::Update { name, value } => format!("update {} = {}", name, expr_to_string(value)),
+    }
+}
+
+fn expr_to_string_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    out.push_str(s);
+    out.push('"');
+    out
+}
+
+fn let_binding_to_string(b: &LetBinding) -> String {
+    if let Some(default) = &b.default {
+        format!("{} = {}", b.name, expr_to_string(default))
+    } else {
+        b.name.clone()
+    }
+}
+
+pub struct Environment {
+    pub variables: HashMap<String, Value>,
+    pub functions: HashMap<String, Function>,
+}
