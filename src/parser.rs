@@ -574,7 +574,7 @@ fn parse_at_lang_suffix(call_expr: Expr, call_end: usize, i: &str) -> Result<(Ex
     if !rest.starts_with('@') {
         return Ok((call_expr, call_end));
     }
-    let at_in_rest = rest.chars().next().unwrap();
+    let _at_in_rest = rest.chars().next().unwrap();
     let lang_start = call_end + (i[call_end..].len() - rest.len()) + 1;
     let lang_start = skip_ws(i, lang_start);
     let lang_end = i[lang_start..]

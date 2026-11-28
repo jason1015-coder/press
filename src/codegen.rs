@@ -357,7 +357,7 @@ impl<'ctx> Codegen<'ctx> {
                     arg_ptrs.push(BasicMetadataValueEnum::PointerValue(ptr_i8_pv));
                     arg_lens.push(BasicMetadataValueEnum::IntValue(self.i64.const_int(1, false)));
                 }
-                let func_len = self.i64.const_int(function.len() as u64, false);
+                let _func_len = self.i64.const_int(function.len() as u64, false);
                 let total_args = self.i64.const_int(arg_ptrs.len() as u64, false);
                 let args = vec![
                     BasicMetadataValueEnum::PointerValue(func_ptr),
