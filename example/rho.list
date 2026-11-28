@@ -1,0 +1,11 @@
+{
+  "languages": {
+    "python": [
+      {
+        "language": "python",
+        "library": "pygame",
+        "command": "true"
+      }
+    ]
+  }
+}

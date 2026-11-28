@@ -106,8 +106,14 @@ fn extract_steal_entries(text: &str) -> Result<Vec<RhoEntry>, String> {
             }
         };
         let brace_content = inner[..brace_end].trim();
-        // Reject text after the closing brace — the outside-brace form is not allowed.
-        let after_brace_text = inner[brace_end + 1..].trim_start();
+        // Reject text after the closing brace on the same line — the outside-brace
+        // form is not allowed. Text on later lines is the rest of the program, not
+        // part of this `steal{}` form.
+        let after_brace_text = inner[brace_end + 1..]
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .trim();
         if !after_brace_text.is_empty() {
             return Err(
                 "Expected `}}` to end steal{{}} — extra text after braces is not allowed; `@ language` must be inside the braces, e.g. steal{{ lib @ python }}".to_string(),

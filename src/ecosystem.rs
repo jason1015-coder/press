@@ -43,6 +43,8 @@ impl LanguageDef {
 pub fn environment_languages() -> Vec<LanguageDef> {
     vec![
         language_python(),
+        language_python_binary(),
+        language_python_wheel(),
         language_javascript(),
         language_typescript(),
         language_rust(),
@@ -67,6 +69,26 @@ fn language_python() -> LanguageDef {
         name: "Python".into(),
         manager: Some("pip".into()),
         install_command_template: Some("pip3 install --target {sandbox}/python {lib}".into()),
+        tool_check: Some("python3 -m pip --version".into()),
+    }
+}
+
+fn language_python_binary() -> LanguageDef {
+    LanguageDef {
+        key: "python-binary".into(),
+        name: "Python (binary wheel)".into(),
+        manager: Some("pip".into()),
+        install_command_template: Some("pip3 install --target {sandbox}/python --only-binary :all: {lib}".into()),
+        tool_check: Some("python3 -m pip --version".into()),
+    }
+}
+
+fn language_python_wheel() -> LanguageDef {
+    LanguageDef {
+        key: "python-wheel".into(),
+        name: "Python (wheel)".into(),
+        manager: Some("pip".into()),
+        install_command_template: Some("pip3 install --target {sandbox}/python --only-binary pygame {lib}".into()),
         tool_check: Some("python3 -m pip --version".into()),
     }
 }
