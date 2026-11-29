@@ -1,8 +1,17 @@
 name: Build press example (pong)
 
+# press builds against LLVM 21 (`inkwell`/`llvm-sys` pin the 21.1 API), so every
+# job installs LLVM 21 *before* `cargo build` and points LLVM_SYS_211_PREFIX at
+# it. The variable is read by llvm-sys' own build script, so it has to be set in
+# the job environment rather than in build.rs.
+#
+# Windows is not in the matrix yet: `rho build` runs install commands through
+# `sh` and links the generated assembly with a `gcc`-style driver, and Windows
+# runners provide neither.
+
 on:
   push:
-    branches: [main]
+    branches: [main, master]
     paths:
       - 'example/**'
       - '.github/workflows/build-example.yml'
@@ -12,7 +21,7 @@ on:
       - 'vendor/**'
       - 'build.rs'
   pull_request:
-    branches: [main]
+    branches: [main, master]
     paths:
       - 'example/**'
       - '.github/workflows/build-example.yml'
@@ -28,14 +37,33 @@ jobs:
     name: Build example on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
 
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install LLVM 21 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21
+          sudo apt-get install -y llvm-21-dev libpolly-21-dev zlib1g-dev libffi-dev libxml2-dev
+          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+
+      - name: Install LLVM 21 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@21
+          llvm_prefix="$(brew --prefix llvm@21)"
+          echo "LLVM_SYS_211_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
 
       - name: Cache cargo build
         uses: actions/cache@v4
@@ -44,45 +72,29 @@ jobs:
           key: cargo-build-example-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Build release binaries
-        run: cargo build --release --quiet 2>&1
+        run: cargo build --release --quiet
 
       - name: Verify press toolchain
         run: |
           ls -la target/release/presslang target/release/rho
           target/release/rho help
 
-      - name: Install Linux LLVM/clang toolchain
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang llc gcc
-
-      - name: Install macOS LLVM/clang toolchain
-        if: matrix.os == 'macos-latest'
-        run: |
-          brew install llvm
-          echo "LLVM_SYS_2110_PREFIX=$(brew --prefix llvm)" >> $GITHUB_ENV
-          echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
-
-      - name: Install Windows LLVM/clang toolchain
-        if: matrix.os == 'windows-latest'
-        run: |
-          choco install llvm --version=21.1.2 --no-progress -y
-          Write-Output "LLVM_SYS_2110_PREFIX=C:\Program Files\LLVM" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Write-Output "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-
       - name: Install Python and pygame
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install pygame
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pygame
 
       - name: Build the press Pong example
         working-directory: example
-        run: |
-          ../target/release/rho build
+        run: ../target/release/rho build
+
+      - name: Run the press Pong example
+        working-directory: example
+        run: ./press
 
       - name: Show build artifacts
         if: always()
-        run: |
-          ls -la example/press.ll example/press.s example/press rho.list pressCACHE || true
         shell: bash
+        working-directory: example
+        run: |
+          ls -la press.ll press.s press rho.list pressCACHE || true

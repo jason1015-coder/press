@@ -413,10 +413,20 @@ fn build_with_llvm(root: &Path) -> Result<PathBuf, String> {
     let s = root.join("press.s");
     let out = root.join("press");
 
+    // `llc` defaults to the static relocation model, while gcc/clang on both
+    // Linux and macOS produce PIE executables by default; linking the two
+    // fails with "relocation R_X86_64_32 ... can not be used when making a PIE
+    // object". Emit position independent code so the assembly links either way.
     let llc = Command::new("llc")
-        .args(["-O2", ll.to_str().unwrap(), "-o", s.to_str().unwrap()])
+        .args([
+            "-O2",
+            "-relocation-model=pic",
+            ll.to_str().unwrap(),
+            "-o",
+            s.to_str().unwrap(),
+        ])
         .status()
-        .map_err(|e| format!("llc invocation failed: {}", e))?;
+        .map_err(|e| format!("llc invocation failed (is llc on PATH?): {}", e))?;
 
     if !llc.success() {
         return Err("LLVM IR -> assembly failed (llc not found)".to_string());
@@ -425,7 +435,7 @@ fn build_with_llvm(root: &Path) -> Result<PathBuf, String> {
     let gcc = Command::new("gcc")
         .args([s.to_str().unwrap(), "-o", out.to_str().unwrap(), "-O2"])
         .status()
-        .map_err(|e| format!("linker invocation failed: {}", e))?;
+        .map_err(|e| format!("linker invocation failed (is gcc/cc on PATH?): {}", e))?;
 
     if !gcc.success() {
         return Err("assembly -> executable failed (gcc not found or link failed)".to_string());
