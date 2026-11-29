@@ -190,6 +190,30 @@ fn codegen_foreign_call_routes_to_bridge() {
         .expect("compile_entry failed:");
 }
 
+#[test]
+fn codegen_nested_if_in_else() {
+    // A nested `if` inside a branch opens and merges its own blocks; the outer
+    // phi must reference the block that actually branches to it, otherwise the
+    // module fails LLVM verification.
+    assert_eq!(
+        run_compiled("def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(5,0,10)\n"),
+        "Number(5)\n"
+    );
+    assert_eq!(
+        run_compiled("def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(-1,0,10)\n"),
+        "Number(0)\n"
+    );
+}
+
+#[test]
+fn codegen_if_without_else_nested() {
+    assert_eq!(
+        run_compiled("if(1)(if(0)(1)else(2))else(3)\n"),
+        "Number(2)\n"
+    );
+    assert_eq!(run_compiled("if(0)(42)\n"), "Null\n");
+}
+
 // ---- ARC-specific cases ---------------------------------------------------
 //
 // These exercise the reference-counted value model end to end. A missing

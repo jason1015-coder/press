@@ -380,32 +380,39 @@ impl<'ctx> Codegen<'ctx> {
                     .get_parent()
                     .unwrap();
                 let then_blk = self.ctx.append_basic_block(func.clone(), "then");
-                let else_blk = else_b
-                    .as_ref()
-                    .map(|_| self.ctx.append_basic_block(func.clone(), "else"))
-                    .unwrap_or_else(|| then_blk);
+                let else_blk = self.ctx.append_basic_block(func.clone(), "else");
                 let merge = self.ctx.append_basic_block(func.clone(), "ifmerge");
                 self.builder
                     .build_conditional_branch(c, then_blk, else_blk)
                     .map_err(|e| e.to_string())?;
                 self.builder.position_at_end(then_blk);
                 let then_val = self.compile_expr(then_b)?;
+                // A branch body can itself contain `if`/`loop` expressions, which
+                // open and merge their own blocks, so the block that falls
+                // through into `merge` is wherever the builder ended up rather
+                // than the block we started the branch in. The phi must name
+                // those actual predecessors or the IR fails verification.
+                let then_end = self
+                    .builder
+                    .get_insert_block()
+                    .ok_or("no insert block after then branch")?;
                 self.builder
                     .build_unconditional_branch(merge)
                     .map_err(|e| e.to_string())?;
                 self.builder.position_at_end(else_blk);
-                let ev = if let Some(fb) = else_b.as_ref() {
-                    let fb_val = self.compile_expr(fb)?;
-                    self.builder
-                        .build_unconditional_branch(merge)
-                        .map_err(|e| e.to_string())?;
-                    fb_val
-                } else {
-                    self.builder
-                        .build_unconditional_branch(merge)
-                        .map_err(|e| e.to_string())?;
-                    self.null_box()
+                // A missing `else` still gets its own block so the null result is
+                // materialized there instead of after the then-branch terminator.
+                let ev = match else_b.as_ref() {
+                    Some(fb) => self.compile_expr(fb)?,
+                    None => self.null_box(),
                 };
+                let else_end = self
+                    .builder
+                    .get_insert_block()
+                    .ok_or("no insert block after else branch")?;
+                self.builder
+                    .build_unconditional_branch(merge)
+                    .map_err(|e| e.to_string())?;
                 self.builder.position_at_end(merge);
                 // Only the taken branch's value is created at runtime; it flows
                 // through the phi to the caller, which releases the result.
@@ -413,7 +420,7 @@ impl<'ctx> Codegen<'ctx> {
                     .builder
                     .build_phi(self.i8_ptr.clone(), "ifphi")
                     .map_err(|e| e.to_string())?;
-                phi.add_incoming(&[(&then_val, then_blk), (&ev, else_blk)]);
+                phi.add_incoming(&[(&then_val, then_end), (&ev, else_end)]);
                 Ok(phi.as_basic_value())
             }
             Expr::Loop { condition, body } => {
