@@ -41,80 +41,80 @@ fn assert_output_contains(input: &str, expected: &str, test_name: &str) {
 #[test]
 fn test_def_and_function_call() {
     assert_output_contains(
-        "def f(x){x}\nf(2)\n",
+        "def f(x)(x)\nf(2)\n",
         "Number(2",
-        "def f(x){x}; f(2) should return Number(2",
+        "def f(x)(x); f(2) should return Number(2",
     );
 }
 
 #[test]
 fn test_def_stores_body_correctly() {
     assert_output_contains(
-        "def f(x){x}\n",
+        "def f(x)(x)\n",
         "Defined: f(1) = x",
-        "def f(x){x} should show body as 'x'",
+        "def f(x)(x) should show body as 'x'",
     );
 }
 
 #[test]
 fn test_def_with_multiple_params() {
     assert_output_contains(
-        "def add(a,b){a}\nadd(1,2)\n",
+        "def add(a,b)(a)\nadd(1,2)\n",
         "Number(1",
-        "def add(a,b){a}; add(1,2) should return Number(1",
+        "def add(a,b)(a); add(1,2) should return Number(1",
     );
 }
 
 #[test]
 fn test_let_binding() {
     assert_output_contains(
-        "let{x=3; x}\n",
+        "let(x=3; x)\n",
         "Number(3",
-        "let{x=3; x} should evaluate to Number(3",
+        "let(x=3; x) should evaluate to Number(3",
     );
 }
 
 #[test]
 fn test_if_truthy() {
     assert_output_contains(
-        "if(1){42}\n",
+        "if(1)(42)\n",
         "Number(42",
-        "if(1){42} should return Number(42",
+        "if(1)(42) should return Number(42",
     );
 }
 
 #[test]
 fn test_if_truthy_with_parens() {
-    assert_output_contains("if(1){2}\n", "Number(2", "if(1){2} should return Number(2");
+    assert_output_contains("if(1)(2)\n", "Number(2", "if(1)(2) should return Number(2");
 }
 
 #[test]
 fn test_if_falsy_with_else() {
     assert_output_contains(
-        "if(0){1}else{2}\n",
+        "if(0)(1)else(2)\n",
         "Number(2",
-        "if(0){1}else{2} should return Number(2",
+        "if(0)(1)else(2) should return Number(2",
     );
 }
 
 #[test]
 fn test_if_falsy_no_else() {
-    assert_output_contains("if(0){1}\n", "Null", "if(0){1} should return Null");
+    assert_output_contains("if(0)(1)\n", "Null", "if(0)(1) should return Null");
 }
 
 #[test]
 fn test_loop_zero_iterations() {
-    assert_output_contains("loop(0){42}\n", "Null", "loop(0){42} should return Null");
+    assert_output_contains("loop(0)(42)\n", "Null", "loop(0)(42) should return Null");
 }
 
 #[test]
 fn test_steal() {
-    // `steal{}` is install-only; the interpreter no longer integrates installed
+    // `steal()` is install-only; the interpreter no longer integrates installed
     // libraries.
     assert_output_contains(
-        "steal{ std @ js }\n",
+        "steal( std @ js )\n",
         "Null",
-        "steal{ std @ js } should be accepted as a no-op registration form",
+        "steal( std @ js ) should be accepted as a no-op registration form",
     );
 }
 
@@ -123,9 +123,9 @@ fn test_foreign_call() {
     // `func(args)@lang` is the only integration point, and its compiled bridge is
     // `press_foreign`; the interpreted path is now a stub.
     assert_output_contains(
-        "steal{ random @ py }\nprint(random(1, 10)@py)\n",
+        "steal( random @ py )\nprint(random(1, 10)@py)\n",
         "Null",
-        "steal{ random @ py }; print(random(1, 10)@py) should be accepted as a no-op foreign call",
+        "steal( random @ py ); print(random(1, 10)@py) should be accepted as a no-op foreign call",
     );
 }
 
@@ -162,13 +162,13 @@ fn test_null() {
     assert_output_contains("null\n", "Null", "null should return Null");
 }
 
-/// Note: loop(1){42} is an infinite loop by design — condition 1 is always truthy.
+/// Note: loop(1)(42) is an infinite loop by design — condition 1 is always truthy.
 /// We do not test it here because it would hang the test runner.
 #[test]
 fn test_def_body_is_evaluated_in_fresh_scope() {
     // f(10) should return Number(10) — the param x is bound to 10 in a fresh scope
     assert_output_contains(
-        "def f(x){x}\nf(10)\n",
+        "def f(x)(x)\nf(10)\n",
         "Number(10",
         "f(10) should return Number(10)",
     );
@@ -212,27 +212,15 @@ fn test_negation_of_variable() {
 
 #[test]
 fn test_negation_of_literal() {
-    assert_output_contains(
-        "-3\n",
-        "Number(-3",
-        "-3 should return Number(-3)",
-    );
+    assert_output_contains("-3\n", "Number(-3", "-3 should return Number(-3)");
 }
 
 #[test]
 fn test_negation_in_expression() {
-    assert_output_contains(
-        "-1 + 2\n",
-        "Number(1",
-        "-1 + 2 should return Number(1)",
-    );
+    assert_output_contains("-1 + 2\n", "Number(1", "-1 + 2 should return Number(1)");
 }
 
 #[test]
 fn test_negation_with_space() {
-    assert_output_contains(
-        "- 3\n",
-        "Number(-3",
-        "- 3 should return Number(-3)",
-    );
+    assert_output_contains("- 3\n", "Number(-3", "- 3 should return Number(-3)");
 }

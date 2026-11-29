@@ -1,11 +1,15 @@
 /target
 /pressCACHE
 
+# IDE
+.idea
+.vscode
+.freebuff/
+.kilo/
 
-# Added by cargo
-#
-# already existing elements were commented out
-
-#/target
-
+# Build artifacts
 /target_test
+
+# OS files
+.DS_Store
+Thumbs.db

@@ -105,7 +105,19 @@ pub enum Expr {
         right: Box<Expr>,
     },
     Print(Box<Expr>),
-    Update { name: String, value: Box<Expr> },
+    Update {
+        name: String,
+        value: Box<Expr>,
+    },
+    /// `import( module )` - import a PRESS module by project-relative path.
+    /// The `functions` map holds the imported functions, merged into the
+    /// importer's environment at evaluation/compile time.
+    Import {
+        module: String,
+        functions: HashMap<String, Function>,
+    },
+    /// `return( expr )` - explicit return from a function.
+    Return(Box<Expr>),
 }
 
 pub fn expr_to_string(expr: &Expr) -> String {
@@ -122,11 +134,11 @@ pub fn expr_to_string(expr: &Expr) -> String {
                 .map(let_binding_to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("let {{{}}}; {}", bs, expr_to_string(body))
+            format!("let({{{}}}; {})", bs, expr_to_string(body))
         }
         Expr::FunctionDef(name, params, body) => {
             let ps = params.join(", ");
-            format!("def {}({}){{{}}}", name, ps, expr_to_string(body))
+            format!("def {}({})({})", name, ps, expr_to_string(body))
         }
         Expr::FunctionCall(name, args) => {
             let as_ = args
@@ -139,13 +151,13 @@ pub fn expr_to_string(expr: &Expr) -> String {
         Expr::IfCond(c, tb, fb) => {
             if let Some(fb) = fb.as_ref() {
                 format!(
-                    "if ({}) {} else ({})",
+                    "if ({}) ({}) else ({})",
                     expr_to_string(c),
                     expr_to_string(tb),
                     expr_to_string(fb)
                 )
             } else {
-                format!("if ({}) {}", expr_to_string(c), expr_to_string(tb))
+                format!("if ({}) ({})", expr_to_string(c), expr_to_string(tb))
             }
         }
         Expr::ForeignCall {
@@ -166,13 +178,16 @@ pub fn expr_to_string(expr: &Expr) -> String {
             command,
         } => {
             if let Some(cmd) = command {
-                format!("steal{{}}{}@{} \"{}\" (install-only)", library, language, cmd)
+                format!(
+                    "steal({}@{} \"{}\") (install-only)",
+                    library, language, cmd
+                )
             } else {
-                format!("steal{{}}{}@{} (install-only)", library, language)
+                format!("steal({}@{}) (install-only)", library, language)
             }
         }
         Expr::Loop { condition, body } => format!(
-            "loop ({}) {}",
+            "loop ({}) ({})",
             expr_to_string(condition),
             expr_to_string(body)
         ),
@@ -182,13 +197,20 @@ pub fn expr_to_string(expr: &Expr) -> String {
                 .map(expr_to_string)
                 .collect::<Vec<_>>()
                 .join("; ");
-            format!("{{{}}}", items)
+            format!("({})", items)
         }
         Expr::BinaryOp { op, left, right } => {
-            format!("({} {} {})", expr_to_string(left), op.symbol(), expr_to_string(right))
+            format!(
+                "({} {} {})",
+                expr_to_string(left),
+                op.symbol(),
+                expr_to_string(right)
+            )
         }
         Expr::Print(e) => format!("print({})", expr_to_string(e)),
         Expr::Update { name, value } => format!("update {} = {}", name, expr_to_string(value)),
+        Expr::Import { module, .. } => format!("import({})", module),
+        Expr::Return(e) => format!("return({})", expr_to_string(e)),
     }
 }
 

@@ -1,33 +1,33 @@
-steal{ pygame @ python "true" }
+steal( pygame @ python "true" )
 print("Press Pong")
 print("A pong game written in press, with pygame stolen from python")
 print("Controls: W/S or Up/Down move the left paddle; first to 5 wins")
 
-def screen_w(){640}
-def screen_h(){480}
-def paddle_w(){10}
-def paddle_h(){80}
-def paddle_speed(){8}
-def ball_size(){10}
-def fps(){60}
+def screen_w()(640)
+def screen_h()(480)
+def paddle_w()(10)
+def paddle_h()(80)
+def paddle_speed()(8)
+def ball_size()(10)
+def fps()(60)
 
-def clamp(v,lo,hi){if(v<lo){lo}else{if(v>hi){hi}else{v}}}
-def paddle_up(y){clamp(y - paddle_speed(),0,screen_h() - paddle_h())}
-def paddle_down(y){clamp(y + paddle_speed(),0,screen_h() - paddle_h())}
-def ball_left(bx){if(bx < 0){true}else{false}}
-def ball_right(bx){if(bx > screen_w() - ball_size()){true}else{false}}
-def hits_paddle(bx,by,px,py){if(bx <= px + paddle_w()){if(by + ball_size() >= py){if(by <= py + paddle_h()){true}else{false}}else{false}}else{false}}
-def bounce_x(bx,vx){if(bx + vx > screen_w() - ball_size()){bx - vx}else{if(bx + vx < 0){bx - vx}else{bx + vx}}}
-def bounce_y(by,vy){if(by + vy > screen_h() - ball_size()){by - vy}else{if(by + vy < 0){by - vy}else{by + vy}}}
-def play_rally(bx,by,vx,vy,px,py,frames){if(frames > 0){{print(bx),print(by),play_rally(bounce_x(bx,vx),bounce_y(by,vy),vx,vy,px,paddle_down(py),frames - 1)}}else{print("rally over")}}
+def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))
+def paddle_up(y)(clamp(y - paddle_speed(),0,screen_h() - paddle_h()))
+def paddle_down(y)(clamp(y + paddle_speed(),0,screen_h() - paddle_h()))
+def ball_left(bx)(if(bx < 0)(true)else(false))
+def ball_right(bx)(if(bx > screen_w() - ball_size())(true)else(false))
+def hits_paddle(bx,by,px,py)(if(bx <= px + paddle_w())(if(by + ball_size() >= py)(if(by <= py + paddle_h())(true)else(false))else(false))else(false))
+def bounce_x(bx,vx)(if(bx + vx > screen_w() - ball_size())(bx - vx)else(if(bx + vx < 0)(bx - vx)else(bx + vx)))
+def bounce_y(by,vy)(if(by + vy > screen_h() - ball_size())(by - vy)else(if(by + vy < 0)(by - vy)else(by + vy)))
+def play_rally(bx,by,vx,vy,px,py,frames)(if(frames > 0)((print(bx),print(by),play_rally(bounce_x(bx,vx),bounce_y(by,vy),vx,vy,px,paddle_down(py),frames - 1)))else(print("rally over")))
 
-def init_window(){pygame_init()@python}
-def open_window(){set_mode(screen_w(),screen_h())@python}
-def set_caption_text(){set_caption("Press Pong")@python}
-def draw_paddle(px,py){draw_rect(px,py,paddle_w(),paddle_h())@python}
-def draw_ball(bx,by){draw_rect(bx,by,ball_size(),ball_size())@python}
-def clock_tick(clock){tick(clock,fps())@python}
-def pressed(key){key_pressed(key)@python}
+def init_window()(pygame_init()@python)
+def open_window()(set_mode(screen_w(),screen_h())@python)
+def set_caption_text()(set_caption("Press Pong")@python)
+def draw_paddle(px,py)(draw_rect(px,py,paddle_w(),paddle_h())@python)
+def draw_ball(bx,by)(draw_rect(bx,by,ball_size(),ball_size())@python)
+def clock_tick(clock)(tick(clock,fps())@python)
+def pressed(key)(key_pressed(key)@python)
 
 init_window()
 open_window()

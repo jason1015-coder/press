@@ -1,6 +1,7 @@
 mod ecosystem;
 
 use ecosystem::{LanguageDef, RhoEntry, RhoList};
+use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -82,46 +83,46 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-/// Very small extraction of `steal{ ... }` forms from text.
-/// Only the inline form `steal{ lib @ lang ["cmd"] }` is accepted.
-/// A `@ language` after the closing brace is rejected.
+/// Very small extraction of `steal( ... )` forms from text.
+/// Only the inline form `steal( lib @ lang ["cmd"] )` is accepted.
+/// A `@ language` after the closing paren is rejected.
 fn extract_steal_entries(text: &str) -> Result<Vec<RhoEntry>, String> {
     let mut out = Vec::new();
     let mut rest = text;
-    while let Some(start) = rest.find("steal{") {
+    while let Some(start) = rest.find("steal(") {
         let after = &rest[start + 5..];
-        if !after.starts_with("{") {
+        if !after.starts_with("(") {
             rest = &rest[start + 5..];
             continue;
         }
         let inner = &after[1..];
-        let brace_end = match inner.find('}') {
+        let paren_end = match inner.find(')') {
             Some(i) => i,
             None => {
                 rest = &rest[start + 5..];
                 continue;
             }
         };
-        let brace_content = inner[..brace_end].trim();
-        let after_brace_text = inner[brace_end + 1..]
+        let paren_content = inner[..paren_end].trim();
+        let after_paren_text = inner[paren_end + 1..]
             .split('\n')
             .next()
             .unwrap_or("")
             .trim();
-        if !after_brace_text.is_empty() {
+        if !after_paren_text.is_empty() {
             return Err(
-                "Expected `}}` to end steal{{}} — extra text after braces is not allowed; `@ language` must be inside the braces, e.g. steal{{ lib @ python }}".to_string(),
+                "Expected `)` to end steal() — extra text after parens is not allowed; `@ language` must be inside the parens, e.g. steal( lib @ python )".to_string(),
             );
         }
-        let entry = parse_steal_inner(brace_content)?;
+        let entry = parse_steal_inner(paren_content)?;
         out.push(entry);
-        rest = &after[brace_end + 1..];
+        rest = &after[paren_end + 1..];
     }
     Ok(out)
 }
 
-/// Parse the interior of a `steal{}` that uses the inline form:
-/// `steal{ lib @ lang ["cmd"] }`.
+/// Parse the interior of a `steal()` that uses the inline form:
+/// `steal( lib @ lang ["cmd"] )`.
 fn parse_steal_inner(inside: &str) -> Result<RhoEntry, String> {
     let at = inside.find('@');
     let (lib, after_at) = match at {
@@ -134,11 +135,11 @@ fn parse_steal_inner(inside: &str) -> Result<RhoEntry, String> {
             (l, c)
         }
         _ => {
-            return Err("steal{} missing `@ language` — e.g. steal{ lib @ python }".to_string());
+            return Err("steal() missing `@ language` — e.g. steal( lib @ python )".to_string());
         }
     };
     if lib.is_empty() || lang.is_empty() {
-        return Err("steal{} missing library or language".to_string());
+        return Err("steal() missing library or language".to_string());
     }
     Ok(RhoEntry {
         language: lang,
@@ -150,21 +151,21 @@ fn parse_steal_inner(inside: &str) -> Result<RhoEntry, String> {
 fn parse_lang_and_command(rest: &str) -> Result<(String, Option<String>), String> {
     let rest = rest.trim();
     if rest.is_empty() {
-        return Err("steal{} missing language".to_string());
+        return Err("steal() missing language".to_string());
     }
     let lang_end = rest
         .find(|c: char| c.is_whitespace() || c == '"')
         .unwrap_or(rest.len());
     let lang = rest[..lang_end].trim().to_string();
     if lang.is_empty() {
-        return Err("steal{} missing language".to_string());
+        return Err("steal() missing language".to_string());
     }
     let after_lang = rest[lang_end..].trim_start();
     let command = if let Some(first) = after_lang.chars().next() {
         if first == '"' {
             let close = after_lang[1..]
                 .find('"')
-                .ok_or("unclosed quote in steal{}")?
+                .ok_or("unclosed quote in steal()")?
                 + 1;
             Some(after_lang[1..close].to_string())
         } else {
@@ -219,9 +220,9 @@ fn run_build() -> Result<(), String> {
             "Installing {} language ecosystem(s) into pressCACHE/ sandbox...",
             list.languages.len()
         );
-        for (lang, vec) in &list.languages {
-            install_language_sandbox(&root, lang, vec)?;
-        }
+        list.languages
+            .par_iter()
+            .try_for_each(|(lang, vec)| install_language_sandbox(&root, lang, vec))?;
     }
 
     let out = build_with_llvm(&root)?;
@@ -231,7 +232,6 @@ fn run_build() -> Result<(), String> {
 
 /// Create the pressCACHE layout and per-language sandbox dirs for all
 /// available and customizable language flags up front.
-
 
 fn install_language_sandbox(root: &Path, lang: &str, entries: &[RhoEntry]) -> Result<(), String> {
     let def = match ecosystem::resolve_language(lang) {
@@ -329,10 +329,13 @@ fn build_with_llvm(root: &Path) -> Result<PathBuf, String> {
     // Compile the press source to LLVM IR using the press codegen backend.
     let ctx = inkwell::context::Context::create();
     let mut cg = press::codegen::Codegen::new(&ctx);
-    cg.compile_entry(&source).map_err(|e| format!("codegen error: {}", e))?;
+    cg.compile_entry(&source)
+        .map_err(|e| format!("codegen error: {}", e))?;
 
     let ll = root.join("press.ll");
-    cg.module().print_to_file(&ll).map_err(|e| format!("failed to write press.ll: {}", e))?;
+    cg.module()
+        .print_to_file(&ll)
+        .map_err(|e| format!("failed to write press.ll: {}", e))?;
 
     let s = root.join("press.s");
     let out = root.join("press");
@@ -359,7 +362,13 @@ fn build_with_llvm(root: &Path) -> Result<PathBuf, String> {
     // Some distros build gcc with PIE enabled by default; `-no-pie` keeps the
     // link working on both PIE-default and non-PIE-default toolchains.
     let gcc = Command::new("gcc")
-        .args([s.to_str().unwrap(), "-o", out.to_str().unwrap(), "-O2", "-no-pie"])
+        .args([
+            s.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+            "-O2",
+            "-no-pie",
+        ])
         .status()
         .map_err(|e| format!("linker invocation failed (is gcc/cc on PATH?): {}", e))?;
 
@@ -405,7 +414,7 @@ fn run_get(args: &[String]) -> Result<(), String> {
     // Map the old "press" keyword to a no-op acknowledgment.
     if language == "press" {
         println!(
-            "steal{{}} recorded for {} (press subset acknowledges the dependency)",
+            "steal() recorded for {} (press subset acknowledges the dependency)",
             library
         );
         return Ok(());

@@ -14,6 +14,8 @@ fn interp_from_env(env: Environment) -> Interp {
     Interp {
         env,
         foreign: press::ForeignRegistry::default(),
+        import_stack: Vec::new(),
+        return_value: None,
     }
 }
 
@@ -39,7 +41,7 @@ fn parse_def_test(input: &str) -> (Expr, Function) {
 
 #[test]
 fn test_parse_def_stores_body_variable() {
-    let (expr, func) = parse_def_test("def f(x){x}");
+    let (expr, func) = parse_def_test("def f(x)(x)");
     match expr {
         Expr::FunctionDef(name, params, body) => {
             assert_eq!(name, "f");
@@ -55,7 +57,7 @@ fn test_parse_def_stores_body_variable() {
 
 #[test]
 fn test_parse_def_stores_body_number() {
-    let (expr, func) = parse_def_test("def f(x){42}");
+    let (expr, func) = parse_def_test("def f(x)(42)");
     match expr {
         Expr::FunctionDef(_, params, body) => {
             assert_eq!(params, vec!["x"]);
@@ -69,7 +71,7 @@ fn test_parse_def_stores_body_number() {
 
 #[test]
 fn test_parse_def_multiline_body() {
-    let (expr, _func) = parse_def_test("def f(x){x + 1}");
+    let (expr, _func) = parse_def_test("def f(x)(x + 1)");
     match expr {
         Expr::FunctionDef(_, params, body) => {
             assert_eq!(params, vec!["x"]);
@@ -89,7 +91,7 @@ fn test_parse_def_multiline_body() {
 
 #[test]
 fn test_parse_def_multi_param() {
-    let (expr, func) = parse_def_test("def add(a, b){a}");
+    let (expr, func) = parse_def_test("def add(a, b)(a)");
     match expr {
         Expr::FunctionDef(_, params, body) => {
             assert_eq!(params, vec!["a", "b"]);
@@ -107,14 +109,14 @@ fn test_parse_def_empty_body_errors() {
         variables: std::collections::HashMap::new(),
         functions: std::collections::HashMap::new(),
     };
-    let result = press_parse_def("def f(){ }", 0, &mut env);
+    let result = press_parse_def("def f()()", 0, &mut env);
     assert!(result.is_err());
     assert!(result.unwrap_err().contains("body must not be empty"));
 }
 
 #[test]
 fn test_parse_def_no_params() {
-    let (expr, func) = parse_def_test("def f(){42}");
+    let (expr, func) = parse_def_test("def f()(42)");
     match expr {
         Expr::FunctionDef(_, params, body) => {
             assert!(params.is_empty());
@@ -127,7 +129,7 @@ fn test_parse_def_no_params() {
 
 #[test]
 fn test_parse_let_single_binding_with_default() {
-    let (expr, _) = parse_let("let{x=3; x}", 0).expect("parse_let failed");
+    let (expr, _) = parse_let("let(x=3; x)", 0).expect("parse_let failed");
     match expr {
         Expr::Let { bindings, body } => {
             assert_eq!(bindings.len(), 1);
@@ -141,7 +143,7 @@ fn test_parse_let_single_binding_with_default() {
 
 #[test]
 fn test_parse_let_two_bindings() {
-    let (expr, _) = parse_let("let{x=3, y=5; x}", 0).expect("parse_let failed");
+    let (expr, _) = parse_let("let(x=3, y=5; x)", 0).expect("parse_let failed");
     match expr {
         Expr::Let { bindings, body } => {
             assert_eq!(bindings.len(), 2);
@@ -155,7 +157,7 @@ fn test_parse_let_two_bindings() {
 
 #[test]
 fn test_parse_let_binding_without_default() {
-    let (expr, _) = parse_let("let{x; 42}", 0).expect("parse_let failed");
+    let (expr, _) = parse_let("let(x; 42)", 0).expect("parse_let failed");
     match expr {
         Expr::Let { bindings, body } => {
             assert_eq!(bindings.len(), 1);
@@ -169,14 +171,14 @@ fn test_parse_let_binding_without_default() {
 
 #[test]
 fn test_parse_let_empty_body_errors() {
-    let result = parse_let("let{x=3}", 0);
+    let result = parse_let("let(x=3)", 0);
     assert!(result.is_err());
     assert!(result.unwrap_err().contains("bindings and body"));
 }
 
 #[test]
 fn test_parse_if_truthy_no_else() {
-    let (expr, _) = parse_if("if(1){2}", 0).expect("parse_if failed");
+    let (expr, _) = parse_if("if(1)(2)", 0).expect("parse_if failed");
     match expr {
         Expr::IfCond(cond, then_branch, else_branch) => {
             assert_eq!(*cond, Expr::Number(1.0));
@@ -189,7 +191,7 @@ fn test_parse_if_truthy_no_else() {
 
 #[test]
 fn test_parse_if_falsy_with_else() {
-    let (expr, _) = parse_if("if(0){1}else{2}", 0).expect("parse_if failed");
+    let (expr, _) = parse_if("if(0)(1)else(2)", 0).expect("parse_if failed");
     match expr {
         Expr::IfCond(cond, then_branch, else_branch) => {
             assert_eq!(*cond, Expr::Number(0.0));
@@ -203,7 +205,7 @@ fn test_parse_if_falsy_with_else() {
 
 #[test]
 fn test_parse_if_condition_in_parens() {
-    let (expr, _) = parse_if("if((1)){2}", 0).expect("parse_if failed");
+    let (expr, _) = parse_if("if((1))(2)", 0).expect("parse_if failed");
     match expr {
         Expr::IfCond(cond, _, _) => {
             assert_eq!(*cond, Expr::Number(1.0));
@@ -214,7 +216,7 @@ fn test_parse_if_condition_in_parens() {
 
 #[test]
 fn test_parse_loop_zero_cond() {
-    let (expr, _) = parse_loop("loop(0){42}", 0).expect("parse_loop failed");
+    let (expr, _) = parse_loop("loop(0)(42)", 0).expect("parse_loop failed");
     match expr {
         Expr::Loop { condition, body } => {
             assert_eq!(*condition, Expr::Number(0.0));
@@ -226,7 +228,7 @@ fn test_parse_loop_zero_cond() {
 
 #[test]
 fn test_parse_loop_cond_without_parens() {
-    let (expr, _) = parse_loop("loop(0) { 42 }", 0).expect("parse_loop failed");
+    let (expr, _) = parse_loop("loop(0) ( 42 )", 0).expect("parse_loop failed");
     match expr {
         Expr::Loop { condition, body } => {
             assert_eq!(*condition, Expr::Number(0.0));
@@ -257,14 +259,8 @@ fn test_eval_string() {
 #[test]
 fn test_eval_boolean() {
     let mut interp = new_interp();
-    assert_eq!(
-        interp.eval(&Expr::Boolean(true)).unwrap(),
-        Value::Boolean(true)
-    );
-    assert_eq!(
-        interp.eval(&Expr::Boolean(false)).unwrap(),
-        Value::Boolean(false)
-    );
+    assert_eq!(interp.eval(&Expr::Boolean(true)).unwrap(), Value::Boolean(true));
+    assert_eq!(interp.eval(&Expr::Boolean(false)).unwrap(), Value::Boolean(false));
 }
 
 #[test]
@@ -279,7 +275,7 @@ fn test_eval_function_call_returns_arg() {
         variables: std::collections::HashMap::new(),
         functions: std::collections::HashMap::new(),
     };
-    press_parse_def("def f(x){x}", 0, &mut env).expect("parse_def failed");
+    press_parse_def("def f(x)(x)", 0, &mut env).expect("parse_def failed");
     let mut interp = interp_from_env(env);
     assert_eq!(
         interp
@@ -298,7 +294,7 @@ fn test_eval_function_call_binds_param() {
         variables: std::collections::HashMap::new(),
         functions: std::collections::HashMap::new(),
     };
-    press_parse_def("def f(x){x}", 0, &mut env).expect("parse_def failed");
+    press_parse_def("def f(x)(x)", 0, &mut env).expect("parse_def failed");
     let mut interp = interp_from_env(env);
     assert_eq!(
         interp
@@ -317,7 +313,7 @@ fn test_eval_function_call_multi_param_returns_first() {
         variables: std::collections::HashMap::new(),
         functions: std::collections::HashMap::new(),
     };
-    press_parse_def("def add(a, b){a}", 0, &mut env).expect("parse_def failed");
+    press_parse_def("def add(a, b)(a)", 0, &mut env).expect("parse_def failed");
     let mut interp = interp_from_env(env);
     assert_eq!(
         interp
@@ -506,7 +502,7 @@ fn test_eval_steal_registers_library() {
         language: "js".to_string(),
         command: None,
     };
-    // `steal{}` is install-only; the interpreter does not integrate installed
+    // `steal()` is install-only; the interpreter does not integrate installed
     // libraries.
     let result = interp.eval(&expr).unwrap();
     assert_eq!(result, Value::Null);
@@ -587,17 +583,14 @@ fn test_parse_negation_of_variable() {
 fn test_parse_negation_of_binary_expr() {
     let (expr, _) = press::parse_expr("-(1 + 2)", 0).expect("parse_expr failed");
     match expr {
-        Expr::Neg(e) => {
-            match *e {
-                Expr::Block(_b) => panic!("expected BinaryOp, got Block"),
-                Expr::BinaryOp { op, left, right } => {
-                    assert_eq!(op, press::BinOp::Add);
-                    assert_eq!(*left, Expr::Number(1.0));
-                    assert_eq!(*right, Expr::Number(2.0));
-                }
-                _ => panic!("expected BinaryOp inside Neg"),
+        Expr::Neg(e) => match *e {
+            Expr::BinaryOp { op, left, right } => {
+                assert_eq!(op, press::BinOp::Add);
+                assert_eq!(*left, Expr::Number(1.0));
+                assert_eq!(*right, Expr::Number(2.0));
             }
-        }
+            _ => panic!("expected BinaryOp inside Neg"),
+        },
         _ => panic!("expected Neg"),
     }
 }
@@ -673,16 +666,14 @@ fn test_parse_print() {
 fn test_parse_print_with_complex_expr() {
     let (expr, _) = press::parse_expr("print(1 + 2)", 0).expect("parse_expr failed");
     match expr {
-        Expr::Print(e) => {
-            match *e {
-                Expr::BinaryOp { op, left, right } => {
-                    assert_eq!(op, press::BinOp::Add);
-                    assert_eq!(*left, Expr::Number(1.0));
-                    assert_eq!(*right, Expr::Number(2.0));
-                }
-                _ => panic!("expected BinaryOp inside Print"),
+        Expr::Print(e) => match *e {
+            Expr::BinaryOp { op, left, right } => {
+                assert_eq!(op, press::BinOp::Add);
+                assert_eq!(*left, Expr::Number(1.0));
+                assert_eq!(*right, Expr::Number(2.0));
             }
-        }
+            _ => panic!("expected BinaryOp inside Print"),
+        },
         _ => panic!("expected Print"),
     }
 }

@@ -78,7 +78,9 @@ fn language_python_binary() -> LanguageDef {
         key: "python-binary".into(),
         name: "Python (binary wheel)".into(),
         manager: Some("pip".into()),
-        install_command_template: Some("pip3 install --target {sandbox}/python --only-binary :all: {lib}".into()),
+        install_command_template: Some(
+            "pip3 install --target {sandbox}/python --only-binary :all: {lib}".into(),
+        ),
         tool_check: Some("python3 -m pip --version".into()),
     }
 }
@@ -88,7 +90,9 @@ fn language_python_wheel() -> LanguageDef {
         key: "python-wheel".into(),
         name: "Python (wheel)".into(),
         manager: Some("pip".into()),
-        install_command_template: Some("pip3 install --target {sandbox}/python --only-binary pygame {lib}".into()),
+        install_command_template: Some(
+            "pip3 install --target {sandbox}/python --only-binary pygame {lib}".into(),
+        ),
         tool_check: Some("python3 -m pip --version".into()),
     }
 }

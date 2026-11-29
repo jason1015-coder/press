@@ -1,6 +1,7 @@
 use crate::expr::{BinOp, Expr, Value};
 use crate::parser::Environment;
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 /// Interpreter-side foreign-library resolution is no longer the integration
 /// point. The compiled binary routes `func(args)@lang` through
@@ -17,6 +18,10 @@ pub struct Interp {
     pub env: Environment,
     #[allow(dead_code)]
     pub foreign: ForeignRegistry,
+    /// Stack of module paths currently being imported, for cycle detection.
+    pub import_stack: Vec<String>,
+    /// When set, the current function call should return this value immediately.
+    pub return_value: Option<Value>,
 }
 
 impl Interp {
@@ -27,6 +32,8 @@ impl Interp {
                 functions: HashMap::new(),
             },
             foreign: ForeignRegistry::default(),
+            import_stack: Vec::new(),
+            return_value: None,
         }
     }
 
@@ -51,12 +58,19 @@ impl Interp {
                             args.len()
                         ));
                     }
+                    let f = f.clone();
                     let mut fi = Interp::new();
+                    fi.import_stack = self.import_stack.clone();
                     for (p, a) in f.params.iter().zip(args.iter()) {
                         let v = fi.eval(a)?;
                         fi.env.variables.insert(p.clone(), v);
                     }
-                    fi.eval_box(&f.body)
+                    let result = fi.eval_box(&f.body)?;
+                    if let Some(ret_val) = fi.return_value.take() {
+                        Ok(ret_val)
+                    } else {
+                        Ok(result)
+                    }
                 } else {
                     panic!("Not implemented: external")
                 }
@@ -158,13 +172,72 @@ impl Interp {
                     BinOp::Ge => Value::Boolean(to_f64(&lv) >= to_f64(&rv)),
                 })
             }
+            Expr::Import { module, .. } => {
+                let module_path = resolve_module_path(module)?;
+                let canonical = module_path
+                    .canonicalize()
+                    .unwrap_or(module_path.clone())
+                    .to_string_lossy()
+                    .to_string();
+                if self.import_stack.contains(&canonical) {
+                    return Err(format!(
+                        "circular import detected: {} -> {}",
+                        self.import_stack.join(" -> "),
+                        canonical
+                    ));
+                }
+                self.import_stack.push(canonical);
+                let source = std::fs::read_to_string(&module_path)
+                    .map_err(|e| format!("failed to read module '{}': {}", module, e))?;
+                let mut imported_env = Environment {
+                    variables: HashMap::new(),
+                    functions: HashMap::new(),
+                };
+                // Parse all lines from the imported module
+                let lines: Vec<&str> = source.lines().collect();
+                for line in &lines {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if line.starts_with("def ") {
+                        crate::parser::parse_def(line, 0, &mut imported_env)
+                            .map_err(|e| format!("parse error in imported def '{}': {}", module, e))?;
+                    } else {
+                        let (expr, end) = crate::parser::parse_expr(line, 0)
+                            .map_err(|e| format!("parse error in imported '{}': {}", module, e))?;
+                        if !line[end..].trim().is_empty() {
+                            return Err(format!("trailing input in imported module '{}'", module));
+                        }
+                        // Evaluate top-level expressions in the imported env
+                        let mut temp_interp = Interp {
+                            env: imported_env,
+                            foreign: ForeignRegistry::default(),
+                            import_stack: self.import_stack.clone(),
+                            return_value: None,
+                        };
+                        temp_interp.eval(&expr)?;
+                        imported_env = temp_interp.env;
+                    }
+                }
+                // Merge imported functions into current env
+                for (name, func) in imported_env.functions {
+                    self.env.functions.entry(name).or_insert(func);
+                }
+                self.import_stack.pop();
+                Ok(Value::Null)
+            }
+            Expr::Return(e) => {
+                let v = self.eval(e)?;
+                self.return_value = Some(v);
+                Ok(Value::Null)
+            }
         }
     }
 
     pub fn eval_box(&mut self, body: &Expr) -> Result<Value, String> {
         self.eval(body)
     }
-
 
     pub fn is_truthy(v: &Value) -> bool {
         match v {
@@ -179,7 +252,13 @@ impl Interp {
 fn to_f64(v: &Value) -> f64 {
     match v {
         Value::Number(n) => *n,
-        Value::Boolean(b) => if *b { 1.0 } else { 0.0 },
+        Value::Boolean(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
         Value::Null => 0.0,
         Value::String(_) => 0.0,
     }
@@ -189,4 +268,21 @@ impl Default for Interp {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Resolve a module name to a file path relative to the project root.
+/// `import( utils )` → `utils.pressl`
+/// `import( std/math )` → `std/math.pressl`
+fn resolve_module_path(module: &str) -> Result<PathBuf, String> {
+    let project_root = std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let path = project_root.join(format!("{}.pressl", module));
+    if !path.exists() {
+        return Err(format!(
+            "module '{}' not found at {}",
+            module,
+            path.display()
+        ));
+    }
+    Ok(path)
 }

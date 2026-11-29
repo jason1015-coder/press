@@ -1,5 +1,6 @@
 use press::{
-    expr_to_string, parse_def, parse_expr, parse_if, parse_let, parse_loop, parse_steal, Expr,
+    expr_to_string, parse_def, parse_expr, parse_if, parse_import, parse_let, parse_loop,
+    parse_return, parse_steal, Expr,
 };
 use std::io::{self, Write};
 
@@ -25,7 +26,7 @@ fn repl() {
                 Ok((ex, end)) => {
                     let rest = &trimmed[end..].trim();
                     if !rest.is_empty() {
-                        println!("Parse: trailing input after def{{}}");
+                        println!("Parse: trailing input after def");
                         continue;
                     }
                     if let Expr::FunctionDef(name, _params, _body) = ex {
@@ -46,12 +47,12 @@ fn repl() {
             }
             continue;
         }
-        if inpt.starts_with("let ") {
+        if inpt.starts_with("let ") || inpt.starts_with("let(") {
             match parse_let(inpt, 0) {
                 Ok((ex, end)) => {
                     let rest = &inpt[end..].trim();
                     if !rest.is_empty() {
-                        println!("Parse: trailing input after let{{}}");
+                        println!("Parse: trailing input after let");
                         continue;
                     }
                     match interp.eval(&ex) {
@@ -64,7 +65,7 @@ fn repl() {
             }
             continue;
         }
-        if inpt.starts_with("update ") || inpt.starts_with("update{") {
+        if inpt.starts_with("update ") || inpt.starts_with("update(") {
             match press::parse_update(inpt, 0) {
                 Ok((ex, end)) => {
                     let rest = &inpt[end..].trim();
@@ -91,10 +92,44 @@ fn repl() {
                         continue;
                     }
                     match interp.eval(&ex) {
-                        Ok(_) => {},
+                        Ok(_) => {}
                         Err(e) => println!("Error: {}", e),
                     }
                     continue;
+                }
+                Err(e) => println!("Parse: {}", e),
+            }
+            continue;
+        }
+        if inpt.starts_with("import(") {
+            match parse_import(inpt, 0) {
+                Ok((ex, end)) => {
+                    let rest = &inpt[end..].trim();
+                    if !rest.is_empty() {
+                        println!("Parse: trailing input after import()");
+                        continue;
+                    }
+                    match interp.eval(&ex) {
+                        Ok(v) => println!("Result: {:?}", v),
+                        Err(e) => println!("Error: {}", e),
+                    }
+                }
+                Err(e) => println!("Parse: {}", e),
+            }
+            continue;
+        }
+        if inpt.starts_with("return(") {
+            match parse_return(inpt, 0) {
+                Ok((ex, end)) => {
+                    let rest = &inpt[end..].trim();
+                    if !rest.is_empty() {
+                        println!("Parse: trailing input after return()");
+                        continue;
+                    }
+                    match interp.eval(&ex) {
+                        Ok(v) => println!("Result: {:?}", v),
+                        Err(e) => println!("Error: {}", e),
+                    }
                 }
                 Err(e) => println!("Parse: {}", e),
             }
@@ -128,12 +163,12 @@ fn repl() {
             }
             continue;
         }
-        if inpt.starts_with("steal{") {
+        if inpt.starts_with("steal(") {
             match parse_steal(inpt, 0) {
                 Ok((ex, end)) => {
                     let rest = &inpt[end..].trim();
                     if !rest.is_empty() {
-                        println!("Parse: trailing input after steal{{}}");
+                        println!("Parse: trailing input after steal()");
                         continue;
                     }
                     match interp.eval(&ex) {

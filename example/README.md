@@ -1,27 +1,27 @@
 # Press Pong
 
-A Pong game written in [press](https://github.com/jason/press), with the graphics and input handled by importing Python's `pygame` through `steal{}`.
+A Pong game written in [press](https://github.com/jason/press), with the graphics and input handled by importing Python's `pygame` through `steal()`.
 
 This example shows how press code can:
 
-- declare an external library with `steal { pygame @ python }`
+- declare an external library with `steal( pygame @ python )`
 - call into the installed Python library with the `@python` foreign-call syntax
 - implement the game loop, state, and rendering using the press expression subset
 
 ## What "Press Pong" demonstrates
 
-- `steal{}` declares a dependency from another ecosystem (here, Python).
+- `steal()` declares a dependency from another ecosystem (here, Python).
 - Foreign calls use `function(args)@language`, for example `pygame@python`, `screen.fill(black)@python`, and `clock.tick(clock, fps)@python`.
 - The rest of the program is normal press: bindings, functions, conditionals, and the loop form.
 
 ### Press syntax notes used in this example
 
-- `steal { pygame @ python }` — declare the Python `pygame` dependency inside the braces, with the language tag inside `{}`.
+- `steal( pygame @ python )` — declare the Python `pygame` dependency inside the parens, with the language tag inside `()`.
 - `pygame_import = pygame@python` — obtain the installed library reference.
 - `pygame_import.display.set_mode([...])@python` — call into Python through press.
-- `if (...) { ... }` — press conditionals.
-- `def name(params) { body }` — press function definitions.
-- `loop (running) { ... }` — press loop form.
+- `if (...) ( ... )` — press conditionals.
+- `def name(params) ( body )` — press function definitions.
+- `loop (running) ( ... )` — press loop form.
 
 ## Prerequisites
 
@@ -43,7 +43,7 @@ From inside the `example/` directory:
 
 `rho build`:
 
-1. scans `pressSRC/*.pressl` for `steal{}` forms
+1. scans `pressSRC/*.pressl` for `steal()` forms
 2. writes `rho.list`
 3. installs the declared Python dependency into the `pressCACHE/python/` sandbox
 4. builds the press sources through LLVM and links the result
@@ -88,15 +88,15 @@ example/
   README.md
 ```
 
-## Notes on the `steal{}` form
+## Notes on the `steal()` form
 
-The `steal{}` form used here is the inline form supported by press:
+The `steal()` form used here is the inline form supported by press:
 
 ```pressl
-steal { pygame @ python }
+steal( pygame @ python )
 ```
 
-The language tag lives inside the braces. The old `steal{ ... } @ language` form is not used here and is rejected by the parser.
+The language tag lives inside the parens. The old `steal( ... ) @ language` form is not used here and is rejected by the parser.
 
 ## Why Python and pygame
 

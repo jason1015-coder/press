@@ -1,4 +1,5 @@
 use crate::expr::{BinOp, Expr, LetBinding, Value};
+use std::collections::HashMap;
 
 pub fn parse_num(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     let mut end = pos;
@@ -143,14 +144,39 @@ pub fn parse_update(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     }
     let after_eq = skip_ws(i, after_name + 1);
     let (value, value_end) = parse_expr(i, after_eq)?;
-    Ok((Expr::Update { name, value: Box::new(value) }, value_end))
+    Ok((
+        Expr::Update {
+            name,
+            value: Box::new(value),
+        },
+        value_end,
+    ))
 }
 
 pub fn parse_block(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     let r = &i[pos..];
-    let bs = r.find('{').ok_or("Expected {")?;
-    let ce = r[bs..].find('}').ok_or("Expected }")? + bs + 1;
-    let inner = &r[bs + 1..ce];
+    let bs = r.find('(').ok_or("Expected (")?;
+    // Find the matching ')' by tracking paren depth
+    let after_open = &r[bs + 1..];
+    let mut depth = 1usize;
+    let mut close = 0usize;
+    for (idx, c) in after_open.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = idx;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err("Unbalanced ( in block".to_string());
+    }
+    let inner = &after_open[..close];
     let mut elems = Vec::new();
     let mut cur = 0;
     let len = inner.len();
@@ -174,7 +200,7 @@ pub fn parse_block(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         }
         cur += 1;
     }
-    Ok((Expr::Block(elems), pos + bs + 1 + (ce - bs) + 1))
+    Ok((Expr::Block(elems), pos + bs + 1 + close + 1))
 }
 
 pub fn parse_loop(i: &str, pos: usize) -> Result<(Expr, usize), String> {
@@ -183,24 +209,20 @@ pub fn parse_loop(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     } else {
         &i[pos + 4..]
     };
-    let cond_end = r.find('{').ok_or("Expected {")?;
-    let cond_str = r[..cond_end].trim();
-    let (cond_expr, _) = if cond_str.starts_with('(') && cond_str.ends_with(')') {
-        parse_expr(cond_str, 0)?
-    } else {
-        parse_value(cond_str, 0)?
-    };
-    let body_start = cond_end + 1;
-    let body_content = &r[body_start..];
+    // The condition is in parens: loop(cond)(body)
+    // Find the first '(' which starts the condition
+    let cond_start = r.find('(').ok_or("Expected ( after loop")?;
+    let after_cond_open = &r[cond_start + 1..];
+    // Find matching ')' for the condition
     let mut depth = 1usize;
-    let mut end = 0usize;
-    for (i, c) in body_content.char_indices() {
+    let mut cond_close = 0usize;
+    for (idx, c) in after_cond_open.char_indices() {
         match c {
-            '{' => depth += 1,
-            '}' => {
+            '(' => depth += 1,
+            ')' => {
                 depth -= 1;
                 if depth == 0 {
-                    end = i;
+                    cond_close = idx;
                     break;
                 }
             }
@@ -208,17 +230,52 @@ pub fn parse_loop(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         }
     }
     if depth != 0 {
-        return Err("Unbalanced braces".to_string());
+        return Err("Unbalanced ( in loop condition".to_string());
     }
-    let body = &body_content[..end].trim();
+    let cond_str = after_cond_open[..cond_close].trim();
+    let (cond_expr, _) = if cond_str.starts_with('(') && cond_str.ends_with(')') {
+        parse_expr(cond_str, 0)?
+    } else {
+        parse_value(cond_str, 0)?
+    };
+    // The body starts after the condition's closing ')'
+    let body_start_in_r = cond_start + 1 + cond_close + 1;
+    let body_content = &r[body_start_in_r..];
+    // Skip whitespace to find the body's opening '('
+    let body_trimmed = body_content.trim_start();
+    let ws_len = body_content.len() - body_trimmed.len();
+    if !body_trimmed.starts_with('(') {
+        return Err("Expected ( for loop body".to_string());
+    }
+    let body_after_open = &body_trimmed[1..];
+    let mut bdepth = 1usize;
+    let mut bend = 0usize;
+    for (idx, c) in body_after_open.char_indices() {
+        match c {
+            '(' => bdepth += 1,
+            ')' => {
+                bdepth -= 1;
+                if bdepth == 0 {
+                    bend = idx;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if bdepth != 0 {
+        return Err("Unbalanced ( in loop body".to_string());
+    }
+    let body = body_after_open[..bend].trim();
     let (body_expr, _) = parse_value(body, 0)?;
     let offset = if i[pos..].starts_with("loop ") { 5 } else { 4 };
+    let total = offset + body_start_in_r + ws_len + 1 + bend + 1;
     Ok((
         Expr::Loop {
             condition: Box::new(cond_expr),
             body: Box::new(body_expr),
         },
-        pos + offset + cond_end + 1 + end + 1,
+        pos + total,
     ))
 }
 
@@ -228,94 +285,133 @@ pub fn parse_if(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     } else {
         &i[pos + 2..]
     };
-    let ce = r.find('{').unwrap_or(r.len());
-    let c = &r[..ce].trim();
+    let keyword_len = if i[pos..].starts_with("if ") { 3 } else { 2 };
+    // Condition is in parens: if(cond)(then) else (else)
+    let cond_open = r.find('(').ok_or("Expected ( after if")?;
+    let after_cond_open = &r[cond_open + 1..];
+    let mut d = 1usize;
+    let mut cond_close = 0usize;
+    for (idx, c) in after_cond_open.char_indices() {
+        match c {
+            '(' => d += 1,
+            ')' => {
+                d -= 1;
+                if d == 0 {
+                    cond_close = idx;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if d != 0 {
+        return Err("Unbalanced ( in if condition".to_string());
+    }
+    let c = after_cond_open[..cond_close].trim();
     let (cexpr, _) = if c.starts_with('(') && c.ends_with(')') {
         parse_expr(c, 0)?
     } else {
         parse_value(c, 0)?
     };
-    let ac = &r[ce + 1..];
-    let mut d = 1usize;
-    let mut tp = 0usize;
-    while tp < ac.len() && d > 0 {
-        match ac.chars().nth(tp) {
-            Some('{') => d += 1,
-            Some('}') => {
-                d -= 1;
-                if d == 0 {
+    // Track absolute position in `r` after the condition's ')'
+    let mut rpos = cond_open + 1 + cond_close + 1;
+    // Skip whitespace to find the then-branch's '('
+    while rpos < r.len() && r[rpos..].starts_with(char::is_whitespace) {
+        rpos += 1;
+    }
+    if rpos >= r.len() || !r[rpos..].starts_with('(') {
+        return Err("Expected ( for then branch".to_string());
+    }
+    rpos += 1; // skip '('
+    let then_content = &r[rpos..];
+    let mut td = 1usize;
+    let mut then_close = 0usize;
+    for (idx, c) in then_content.char_indices() {
+        match c {
+            '(' => td += 1,
+            ')' => {
+                td -= 1;
+                if td == 0 {
+                    then_close = idx;
                     break;
                 }
             }
-            Some(_) => {}
-            None => break,
+            _ => {}
         }
-        tp += 1;
     }
-    let tb = &ac[..tp];
+    if td != 0 {
+        return Err("Unbalanced ( in then branch".to_string());
+    }
+    let tb = &then_content[..then_close];
     let (tbody_expr, _) = parse_expr(tb, 0)?;
-    let mut ep = 0usize;
-    let eb = if ac.len() > tp + 1 && ac[tp + 1..].starts_with("else") {
-        let else_start = tp + 1 + 4;
-        let es = &ac[else_start..];
-        if !es.starts_with('{') {
-            return Err("Expected { after else".to_string());
+    rpos += then_close + 1; // skip past ')'
+    // Skip whitespace to check for else
+    while rpos < r.len() && r[rpos..].starts_with(char::is_whitespace) {
+        rpos += 1;
+    }
+    let eb = if r[rpos..].starts_with("else") {
+        rpos += 4; // skip 'else'
+        // Skip whitespace to find '('
+        while rpos < r.len() && r[rpos..].starts_with(char::is_whitespace) {
+            rpos += 1;
         }
-        let mut dp = 1usize;
-        ep = 1usize;
-        while ep < es.len() && dp > 0 {
-            match es.chars().nth(ep) {
-                Some('{') => dp += 1,
-                Some('}') => {
-                    dp -= 1;
-                    if dp == 0 {
+        if rpos >= r.len() || !r[rpos..].starts_with('(') {
+            return Err("Expected ( after else".to_string());
+        }
+        rpos += 1; // skip '('
+        let else_content = &r[rpos..];
+        let mut ed = 1usize;
+        let mut else_close = 0usize;
+        for (idx, c) in else_content.char_indices() {
+            match c {
+                '(' => ed += 1,
+                ')' => {
+                    ed -= 1;
+                    if ed == 0 {
+                        else_close = idx;
                         break;
                     }
                 }
-                Some(_) => {}
-                None => break,
+                _ => {}
             }
-            ep += 1;
         }
-        let fbody = &es[1..ep];
+        if ed != 0 {
+            return Err("Unbalanced ( in else branch".to_string());
+        }
+        let fbody = &else_content[..else_close];
         let (fbody_expr, _) = parse_expr(fbody, 0)?;
+        rpos += else_close + 1; // skip past ')'
         Some(Box::new(fbody_expr))
     } else {
         None
     };
-    let co_base = if i[pos..].starts_with("if ") { 3 } else { 2 } + ce + 1 + tp + 1;
-    // `ep + 5` accounts for `else` (4) + `{` + body + `}` of the else branch.
-    let co = match eb {
-        Some(_) => co_base + ep + 5,
-        None => co_base,
-    };
     Ok((
         Expr::IfCond(Box::new(cexpr), Box::new(tbody_expr), eb),
-        pos + co,
+        pos + keyword_len + rpos,
     ))
 }
 
-/// Parse `steal{ library @ language ["cmd"] }`.
+/// Parse `steal( library @ language ["cmd"] )`.
 ///
 /// Only the inline form is accepted: the `@ language` (and optional
-/// `"cmd"`) must appear inside the braces. The `steal{ lib } @ lang`
+/// `"cmd"`) must appear inside the parens. The `steal( lib ) @ lang`
 /// form is no longer valid and is rejected.
 pub fn parse_steal(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     let r = &i[pos + 5..];
-    if !r.starts_with("{") {
-        return Err("Expected steal{".to_string());
+    if !r.starts_with("(") {
+        return Err("Expected steal(".to_string());
     }
     let r = &r[1..];
-    let brace_end = r.find('}').ok_or("Expected }")?;
+    let paren_end = r.find(')').ok_or("Expected )")?;
 
-    let inside = r[..brace_end].trim();
+    let inside = r[..paren_end].trim();
 
-    // Reject any text after the closing brace — that would be the old
-    // "outside braces" form, which is no longer supported.
-    let after_brace = r[brace_end + 1..].trim_start();
-    if !after_brace.is_empty() {
+    // Reject any text after the closing paren — that would be the old
+    // "outside parens" form, which is no longer supported.
+    let after_paren = r[paren_end + 1..].trim_start();
+    if !after_paren.is_empty() {
         return Err(
-            "Expected \"}\" to end steal{} — extra text after braces is not allowed; \"@ language\" must be inside the braces, e.g. steal{ lib @ python }".to_string(),
+            "Expected \")\" to end steal() — extra text after parens is not allowed; \"@ language\" must be inside the parens, e.g. steal( lib @ python )".to_string(),
         );
     }
 
@@ -339,12 +435,12 @@ pub fn parse_steal(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         }
         _ => {
             return Err(
-                "expected `@ language` inside `steal{}` — e.g. steal{ lib @ python }".to_string(),
+                "expected `@ language` inside `steal()` — e.g. steal( lib @ python )".to_string(),
             );
         }
     };
 
-    let total_end = pos + 5 + 1 + brace_end + 1;
+    let total_end = pos + 5 + 1 + paren_end + 1;
     Ok((
         Expr::Steal {
             library,
@@ -355,9 +451,9 @@ pub fn parse_steal(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     ))
 }
 
-    /// After the first `@` in a foreign call: `language` is mandatory.
-    /// In `steal{}` the same syntax is used, but a quoted `"cmd"` is allowed
-    /// for languages that do not have a universal package manager.
+/// After the first `@` in a foreign call: `language` is mandatory.
+/// In `steal{}` the same syntax is used, but a quoted `"cmd"` is allowed
+/// for languages that do not have a universal package manager.
 /// The language is the leading token (no whitespace and no double quote).
 /// If a double-quoted string follows (after optional whitespace), it is the
 /// custom command. Otherwise there is no custom command.
@@ -398,9 +494,28 @@ pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     } else {
         &i[pos + 3..]
     };
-    let bs = r.find('{').ok_or("Expected {")?;
-    let ce = r[bs..].find('}').ok_or("Expected }")? + bs + 1;
-    let inner = &r[bs + 1..ce];
+    let bs = r.find('(').ok_or("Expected (")?;
+    // Find the matching ')' by tracking paren depth
+    let after_open = &r[bs + 1..];
+    let mut depth = 1usize;
+    let mut close = 0usize;
+    for (idx, c) in after_open.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = idx;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err("Unbalanced ( in let".to_string());
+    }
+    let inner = &after_open[..close];
     let segments: Vec<&str> = inner.split(';').collect();
     if segments.len() < 2 {
         return Err("Expected bindings and body in let".to_string());
@@ -440,7 +555,7 @@ pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
             bindings,
             body: Box::new(body_expr),
         },
-        pos + (if i[pos..].starts_with("let ") { 4 } else { 3 }) + ce,
+        pos + (if i[pos..].starts_with("let ") { 4 } else { 3 }) + bs + 1 + close + 1,
     ))
 }
 
@@ -448,7 +563,7 @@ pub fn parse_expr(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     if i[pos..].starts_with("let")
         && (i.len() == pos + 3
             || i.chars().nth(pos + 3) == Some(' ')
-            || i.chars().nth(pos + 3) == Some('{'))
+            || i.chars().nth(pos + 3) == Some('('))
     {
         return parse_let(i, pos);
     }
@@ -466,24 +581,24 @@ pub fn parse_expr(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     {
         return parse_loop(i, pos);
     }
-    if i[pos..].starts_with("steal{") {
+    if i[pos..].starts_with("steal(") {
         return parse_steal(i, pos);
     }
+    if i[pos..].starts_with("import(") {
+        return parse_import(i, pos);
+    }
+    if i[pos..].starts_with("return(") {
+        return parse_return(i, pos);
+    }
     if i[pos..].starts_with("@")
-        && (i.len() == pos + 1
-            || i.chars().nth(pos + 1).is_some_and(|c| c.is_whitespace()))
+        && (i.len() == pos + 1 || i.chars().nth(pos + 1).is_some_and(|c| c.is_whitespace()))
     {
         return Err("unexpected @ language without a preceding call".to_string());
-    }
-    if i[pos..].starts_with("{") {
-        return parse_block(i, pos);
     }
     if i[pos..].starts_with("print(") {
         return parse_print(i, pos);
     }
-    if i[pos..].starts_with("update")
-        && (i.len() == pos + 6
-            || i.chars().nth(pos + 6) == Some(' '))
+    if i[pos..].starts_with("update") && (i.len() == pos + 6 || i.chars().nth(pos + 6) == Some(' '))
     {
         return parse_update(i, pos);
     }
@@ -567,7 +682,11 @@ fn parse_primary(i: &str, pos: usize) -> Result<(Expr, usize), String> {
 /// `func(args)@lang` shape for external calls. If there is no `@lang`,
 /// the form is a plain Press function call. If there is an `@lang`,
 /// it becomes a foreign call and the language tag is mandatory.
-fn parse_at_lang_suffix(call_expr: Expr, call_end: usize, i: &str) -> Result<(Expr, usize), String> {
+fn parse_at_lang_suffix(
+    call_expr: Expr,
+    call_end: usize,
+    i: &str,
+) -> Result<(Expr, usize), String> {
     // Allow whitespace between the closing paren and the `@`.
     let rest = &i[call_end..];
     let rest = rest.trim_start();
@@ -591,19 +710,13 @@ fn parse_at_lang_suffix(call_expr: Expr, call_end: usize, i: &str) -> Result<(Ex
             args,
             language,
         },
-        _ => {
-            return Err("only function calls can be followed by @lang".to_string())
-        }
+        _ => return Err("only function calls can be followed by @lang".to_string()),
     };
     Ok((expr, total_end))
 }
 
 /// Parse `function_name(args...)` after the call target `function_name`.
-fn parse_call_after_target(
-    first: Expr,
-    name_end: usize,
-    i: &str,
-) -> Result<(Expr, usize), String> {
+fn parse_call_after_target(first: Expr, name_end: usize, i: &str) -> Result<(Expr, usize), String> {
     let after = &i[name_end..].trim_start();
     if !after.starts_with("(") {
         return Ok((first, name_end));
@@ -651,10 +764,7 @@ fn parse_call_after_target(
     }
     let total_end = name_end + p + 1;
     let expr = match &first {
-        Expr::Variable(name) => Expr::FunctionCall(
-            name.clone(),
-            args,
-        ),
+        Expr::Variable(name) => Expr::FunctionCall(name.clone(), args),
         _ => {
             return Err("call target must be a name".to_string());
         }
@@ -695,8 +805,7 @@ fn parse_binop_rhs(
                 break;
             }
             let op2_pos = right_end + (i[right_end..].len() - rest2.len());
-            let (r2, r2end) =
-                parse_binop_rhs(i, skip_ws(i, op2_pos + op2_len), right, prec2 + 1)?;
+            let (r2, r2end) = parse_binop_rhs(i, skip_ws(i, op2_pos + op2_len), right, prec2 + 1)?;
             right = r2;
             right_end = r2end;
         }
@@ -732,8 +841,10 @@ fn allows_unary_minus(rest: &str) -> bool {
         return false;
     }
     let first = operand_start.chars().next().unwrap();
-    matches!(first, '(' | '{' | '-' | '"' | 't' | 'f' | 'n' | 'i' | 'l' | 's' | 'd' | 'e' | 'c' | 'b' | 'a')
-        || first.is_ascii_digit()
+    matches!(
+        first,
+        '(' | '-' | '"' | 't' | 'f' | 'n' | 'i' | 'l' | 's' | 'd' | 'e' | 'c' | 'b' | 'a' | 'r'
+    ) || first.is_ascii_digit()
         || first.is_alphabetic()
 }
 
@@ -766,16 +877,75 @@ pub struct Environment {
     pub functions: std::collections::HashMap<String, crate::expr::Function>,
 }
 
+/// Parse `import( module_name )` where module_name is alphanumeric, `/`, `_`, `-`, `.`
+pub fn parse_import(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    // `import(` is 7 characters; content starts right after the opening paren.
+    let r = &i[pos + 7..];
+    let paren_end = r.find(')').ok_or("Expected ) after import module name")?;
+    let module = r[..paren_end].trim().to_string();
+    if module.is_empty() {
+        return Err("Expected module name in import()".to_string());
+    }
+    if !module
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '/' || c == '_' || c == '-' || c == '.')
+    {
+        return Err(format!("invalid module name: {}", module));
+    }
+    let total_end = pos + 7 + paren_end + 1;
+    Ok((
+        Expr::Import {
+            module,
+            functions: HashMap::new(),
+        },
+        total_end,
+    ))
+}
+
+/// Parse `return( expr )`
+pub fn parse_return(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    // `return(` is 7 characters; content starts right after the opening paren.
+    let r = &i[pos + 7..];
+    let mut depth = 1usize;
+    let mut p = 0;
+    while p < r.len() && depth > 0 {
+        match r.chars().nth(p) {
+            Some('(') => depth += 1,
+            Some(')') => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            Some(_) => {}
+            None => break,
+        }
+        p += 1;
+    }
+    if depth != 0 {
+        return Err("Unbalanced ( in return()".to_string());
+    }
+    let inner = &r[..p];
+    let inner_trimmed = inner.trim();
+    if inner_trimmed.is_empty() {
+        return Err("return() requires an expression".to_string());
+    }
+    let (expr, _) = parse_expr(inner_trimmed, 0)?;
+    let total_end = pos + 7 + p + 1;
+    Ok((Expr::Return(Box::new(expr)), total_end))
+}
+
 pub fn parse_def(i: &str, pos: usize, env: &mut Environment) -> Result<(Expr, usize), String> {
     let r = &i[pos + 4..];
-    let brace_start = r.find('{').ok_or("Expected {")?;
-    let header = &r[..brace_start].trim_start();
-    let paren_start = header.find('(').ok_or("Expected def name(params)")?;
-    let name = header[..paren_start].trim().to_string();
-    let params_str = &header[paren_start + 1..];
-    let paren_end = params_str.rfind(')').ok_or("Expected def name(params)")?;
-    if paren_end != params_str.len() - 1 {
-        return Err("Expected ) at end of param list".to_string());
+    // New syntax: def name(params)(body)
+    // Find the first '(' which starts the params
+    let paren_start = r.find('(').ok_or("Expected def name(params)")?;
+    let header = &r[..paren_start].trim_start();
+    let name = header.trim().to_string();
+    let params_str = &r[paren_start + 1..];
+    let paren_end = params_str.find(')').ok_or("Expected def name(params)")?;
+    if paren_end != params_str.len() - 1 && !params_str[paren_end + 1..].trim_start().starts_with('(') {
+        // There may be whitespace then '(' for the body
     }
     let params_inner = &params_str[..paren_end];
     let params = if params_inner.trim().is_empty() {
@@ -787,13 +957,20 @@ pub fn parse_def(i: &str, pos: usize, env: &mut Environment) -> Result<(Expr, us
             .filter(|s| !s.is_empty())
             .collect()
     };
-    let brace_content = &r[brace_start + 1..];
+    // After the params ')', the body starts with '('
+    let after_params = &params_str[paren_end + 1..];
+    let body_trimmed = after_params.trim_start();
+    let body_ws = after_params.len() - body_trimmed.len();
+    if !body_trimmed.starts_with('(') {
+        return Err("Expected ( for def body".to_string());
+    }
+    let body_content = &body_trimmed[1..];
     let mut depth = 1usize;
     let mut close = 0usize;
-    for (idx, c) in brace_content.char_indices() {
+    for (idx, c) in body_content.char_indices() {
         match c {
-            '{' => depth += 1,
-            '}' => {
+            '(' => depth += 1,
+            ')' => {
                 depth -= 1;
                 if depth == 0 {
                     close = idx;
@@ -804,14 +981,14 @@ pub fn parse_def(i: &str, pos: usize, env: &mut Environment) -> Result<(Expr, us
         }
     }
     if depth != 0 {
-        return Err("Unbalanced braces".to_string());
+        return Err("Unbalanced parens".to_string());
     }
-    let body_str = &brace_content[..close].trim();
+    let body_str = &body_content[..close].trim();
     if body_str.is_empty() {
         return Err("def body must not be empty".to_string());
     }
     let (body, _) = parse_expr(body_str, 0)?;
-    let total_end = pos + 4 + brace_start + 1 + close + 1;
+    let total_end = pos + 4 + paren_start + 1 + paren_end + 1 + body_ws + 1 + close + 1;
     let store = crate::expr::Function {
         name: name.clone(),
         params: params.clone(),

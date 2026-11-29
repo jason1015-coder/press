@@ -1,5 +1,5 @@
-use press::codegen::Codegen;
 use inkwell::context::Context;
+use press::codegen::Codegen;
 use std::process::Command;
 
 /// Return the first existing path for `cmd` among PATH and common LLVM locations.
@@ -9,15 +9,19 @@ fn locate(cmd: &str) -> Option<String> {
     } else {
         Vec::new()
     };
-    dirs.extend([
-        "/usr/bin",
-        "/usr/local/bin",
-        "/usr/lib/llvm-21/bin",
-        "/usr/lib/llvm-14/bin",
-        "/usr/lib/llvm-15/bin",
-        "/usr/lib/llvm-16/bin",
-        "/usr/lib/llvm-17/bin",
-    ].iter().map(|s| s.to_string()));
+    dirs.extend(
+        [
+            "/usr/bin",
+            "/usr/local/bin",
+            "/usr/lib/llvm-21/bin",
+            "/usr/lib/llvm-14/bin",
+            "/usr/lib/llvm-15/bin",
+            "/usr/lib/llvm-16/bin",
+            "/usr/lib/llvm-17/bin",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
     for dir in dirs {
         let path = std::path::Path::new(&dir).join(cmd);
         if path.is_file() {
@@ -65,7 +69,13 @@ fn run_compiled(source: &str) -> String {
     assert!(llc_status.success(), "llc failed");
 
     let status = Command::new(&gcc)
-        .args([s.to_str().unwrap(), "-o", out.to_str().unwrap(), "-O2", "-no-pie"])
+        .args([
+            s.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+            "-O2",
+            "-no-pie",
+        ])
         .status()
         .expect("gcc failed");
     assert!(status.success(), "gcc failed");
@@ -82,27 +92,27 @@ fn codegen_number_literal() {
 
 #[test]
 fn codegen_function_call() {
-    let out = run_compiled("def f(x){x}\nf(5)\n");
+    let out = run_compiled("def f(x)(x)\nf(5)\n");
     assert_eq!(out, "Number(5)\n");
 }
 
 #[test]
 fn codegen_if_then_else() {
-    let out = run_compiled("if(1){42}else{7}\n");
+    let out = run_compiled("if(1)(42)else(7)\n");
     assert_eq!(out, "Number(42)\n");
-    let out = run_compiled("if(0){42}else{7}\n");
+    let out = run_compiled("if(0)(42)else(7)\n");
     assert_eq!(out, "Number(7)\n");
 }
 
 #[test]
 fn codegen_let_binding() {
-    let out = run_compiled("let{x = 3; x}\n");
+    let out = run_compiled("let(x = 3; x)\n");
     assert_eq!(out, "Number(3)\n");
 }
 
 #[test]
 fn codegen_loop() {
-    let out = run_compiled("loop(0){42}\n");
+    let out = run_compiled("loop(0)(42)\n");
     assert_eq!(out, "Null\n");
 }
 
@@ -133,7 +143,10 @@ fn codegen_all_main_lines_expression() {
 
 #[test]
 fn codegen_function_with_local_let() {
-    assert_eq!(run_compiled("def f(x){let{y  = x; y}}\nf(9)\n"), "Number(9)\n");
+    assert_eq!(
+        run_compiled("def f(x)(let(y  = x; y))\nf(9)\n"),
+        "Number(9)\n"
+    );
 }
 
 #[test]
@@ -173,7 +186,58 @@ fn codegen_foreign_call_routes_to_bridge() {
     // directly through Codegen::compile_entry instead of the full llc+gcc pipeline.
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
-    cg.compile_entry("steal{ random @ py }\nprint(random(1, 10)@py)")
+    cg.compile_entry("steal( random @ py )\nprint(random(1, 10)@py)")
         .expect("compile_entry failed:");
 }
 
+// ---- ARC-specific cases ---------------------------------------------------
+//
+// These exercise the reference-counted value model end to end. A missing
+// release leaks (invisible here) but an extra release double-frees and aborts
+// the process, so a clean run is a strong correctness signal on the heap path.
+
+#[test]
+fn arc_string_returned_from_function() {
+    assert_eq!(
+        run_compiled("def greet()( \"hi\" )\ngreet()\n"),
+        "String(\"hi\")\n"
+    );
+}
+
+#[test]
+fn arc_string_bound_and_used_twice() {
+    // The same binding is read twice; each read retains, the binding releases
+    // once at scope exit. A double release here would abort.
+    assert_eq!(run_compiled("let( s = \"abc\"; s )\n"), "String(\"abc\")\n");
+    assert_eq!(
+        run_compiled("def echo(x)( x )\nlet( s = \"xy\"; echo(s) )\n"),
+        "String(\"xy\")\n"
+    );
+}
+
+#[test]
+fn arc_recursion_with_string_result() {
+    // Recursive calls return fresh heap values that must be released exactly once.
+    assert_eq!(
+        run_compiled("def down(n)(if(n>0)(down(n-1))else(\"done\"))\ndown(8)\n"),
+        "String(\"done\")\n"
+    );
+}
+
+#[test]
+fn arc_many_temporaries_do_not_crash() {
+    // Deeply nested arithmetic allocates and releases many short-lived objects.
+    assert_eq!(
+        run_compiled("1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10\n"),
+        "Number(55)\n"
+    );
+}
+
+#[test]
+fn arc_update_rebind_releases_old() {
+    // Rebinding a variable drops the previous value's reference.
+    assert_eq!(
+        run_compiled("update x = 1\nupdate x = 2\nx\n"),
+        "Number(2)\n"
+    );
+}
