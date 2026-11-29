@@ -344,7 +344,7 @@ fn build_with_llvm(root: &Path) -> Result<PathBuf, String> {
     let llc = Command::new("llc")
         .args([
             "-O2",
-            "-relocation-model=pic",
+            "-relocation-model=static",
             ll.to_str().unwrap(),
             "-o",
             s.to_str().unwrap(),
@@ -356,8 +356,10 @@ fn build_with_llvm(root: &Path) -> Result<PathBuf, String> {
         return Err("LLVM IR -> assembly failed (llc not found)".to_string());
     }
 
+    // Some distros build gcc with PIE enabled by default; `-no-pie` keeps the
+    // link working on both PIE-default and non-PIE-default toolchains.
     let gcc = Command::new("gcc")
-        .args([s.to_str().unwrap(), "-o", out.to_str().unwrap(), "-O2"])
+        .args([s.to_str().unwrap(), "-o", out.to_str().unwrap(), "-O2", "-no-pie"])
         .status()
         .map_err(|e| format!("linker invocation failed (is gcc/cc on PATH?): {}", e))?;
 
