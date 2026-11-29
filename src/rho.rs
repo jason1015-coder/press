@@ -217,7 +217,8 @@ fn run_build() -> Result<(), String> {
             .try_for_each(|(lang, vec)| install_language_sandbox(&root, lang, vec))?;
     }
 
-    let out = build_with_llvm(&root)?;
+    let uses_python = entries.iter().any(|e| e.language.starts_with("python"));
+    let out = build_with_llvm(&root, uses_python)?;
     println!("Build successful: {}", out.display());
     Ok(())
 }
@@ -308,7 +309,7 @@ fn install_entry(sandbox: &Path, def: &LanguageDef, entry: &RhoEntry) -> Result<
     Ok(())
 }
 
-fn build_with_llvm(root: &Path) -> Result<PathBuf, String> {
+fn build_with_llvm(root: &Path, uses_python: bool) -> Result<PathBuf, String> {
     // Find a single entry point: pressSRC/main.pressl, otherwise main.pressl.
     let candidates = [root.join("pressSRC/main.pressl"), root.join("main.pressl")];
     let entry = candidates.iter().find(|p| p.exists()).ok_or_else(|| {
@@ -332,9 +333,22 @@ fn build_with_llvm(root: &Path) -> Result<PathBuf, String> {
     let s = root.join("press.s");
     let out = root.join("press");
 
-    // The C runtime that backs `func(args)@lang`, and the Python bridge the
-    // generated executable starts on its first foreign call.
-    let runtime = pybridge::write_runtime(root)?;
+    // The C runtime that backs `func(args)@lang`. The Python bridge script is
+    // compiled into it; when this host can link libpython, `@python` calls run
+    // in-process through the CPython C API instead of starting an interpreter.
+    let python = if uses_python {
+        pybridge::detect_python_embed()
+    } else {
+        None
+    };
+    match &python {
+        Some(found) => println!("  linking @python calls against {}", found.summary),
+        None if uses_python => println!(
+            "  no embeddable libpython found; @python will start an external interpreter at run time"
+        ),
+        None => {}
+    }
+    let runtime = pybridge::write_runtime(root, python.as_ref())?;
 
     // `llc` defaults to the static relocation model, while gcc/clang on both
     // Linux and macOS produce PIE executables by default; linking the two
@@ -357,8 +371,9 @@ fn build_with_llvm(root: &Path) -> Result<PathBuf, String> {
 
     // Some distros build gcc with PIE enabled by default; `-no-pie` keeps the
     // link working on both PIE-default and non-PIE-default toolchains.
-    let gcc = Command::new("gcc")
-        .args([
+    let link = |embed: Option<&pybridge::PythonBuild>| -> Result<(), String> {
+        let mut command = Command::new("gcc");
+        command.args([
             s.to_str().unwrap(),
             runtime.to_str().unwrap(),
             "-o",
@@ -366,12 +381,41 @@ fn build_with_llvm(root: &Path) -> Result<PathBuf, String> {
             "-O2",
             "-no-pie",
             "-lm",
-        ])
-        .status()
-        .map_err(|e| format!("linker invocation failed (is gcc/cc on PATH?): {}", e))?;
+        ]);
+        if let Some(found) = embed {
+            command.arg("-DPRESS_EMBED_PYTHON");
+            command.arg(format!("-I{}", found.include_dir.display()));
+            command.args(&found.link_args);
+        }
+        let linked = command
+            .output()
+            .map_err(|e| format!("linker invocation failed (is gcc/cc on PATH?): {}", e))?;
+        if linked.status.success() {
+            return Ok(());
+        }
+        Err(String::from_utf8_lossy(&linked.stderr).trim().to_string())
+    };
 
-    if !gcc.success() {
-        return Err("assembly -> executable failed (gcc not found or link failed)".to_string());
+    // If libpython cannot be linked, the same runtime still works by starting
+    // an external interpreter, so a failed embed is not a failed build.
+    if let Some(found) = &python {
+        if let Err(error) = link(Some(found)) {
+            println!("  linking libpython failed; falling back to an external interpreter");
+            println!("  {}", error.lines().next().unwrap_or(error.as_str()));
+            link(None).map_err(|fallback| {
+                format!(
+                    "assembly -> executable failed (gcc not found or link failed): {}",
+                    fallback
+                )
+            })?;
+        }
+    } else {
+        link(None).map_err(|error| {
+            format!(
+                "assembly -> executable failed (gcc not found or link failed): {}",
+                error
+            )
+        })?;
     }
 
     Ok(out)

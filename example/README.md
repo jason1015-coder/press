@@ -30,12 +30,13 @@ particular - the score bars at the top just keep counting.
 
 1. scans `pressSRC/*.pressl` for `steal( lib @ language )` and records them in `rho.list`
 2. installs each library into the `pressCACHE/<language>/` sandbox (`pip install --target pressCACHE/python pygame`)
-3. writes `press_rt.c` (the C side of the foreign-call bridge) and `pressCACHE/python/press_bridge.py`
+3. writes `press_rt.c` (the C side of the foreign-call bridge), with the Python bridge script compiled into it
 4. compiles the press sources to LLVM IR, runs `llc`, and links with `gcc press.s press_rt.c -o press`
 
-The first `...@python` call starts a long-lived `python3 press_bridge.py` process. Calls are sent over pipes as
-`CALL name receiver argc args...`; the bridge imports the module, calls it, and sends the result back. So no libpython
-or Python headers are needed to build a press program, and a failing import is reported instead of aborting the binary.
+If the build host has Python headers and a shared `libpython`, `rho build` links CPython and every `...@python` call runs
+in-process through the C API: no interpreter process, no pipes, and no `python3` needed to run the game. Without libpython
+the same embedded script is started once as `python3 -u -c <script>`; either way calls travel as `CALL name receiver argc args...`,
+the bridge imports the module, calls it, and returns the result, and a failing import is reported instead of aborting the binary.
 
 ## How the game keeps its state
 

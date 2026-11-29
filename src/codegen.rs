@@ -191,7 +191,8 @@ impl<'ctx> Codegen<'ctx> {
 
         // `press_foreign(name, language, receiver, args, argc)` is defined by the
         // C runtime `rho build` links next to the generated assembly; it owns the
-        // foreign-call bridge (for `@python`, a long-lived interpreter).
+        // foreign-call bridge (for `@python`, embedded CPython when `rho build`
+        // could link libpython, otherwise an external interpreter).
         let pf_ty = i8_ptr.fn_type(
             &[
                 i8_ptr.into(),
