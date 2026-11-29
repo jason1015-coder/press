@@ -79,13 +79,28 @@ pub fn parse_value(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     // Numeric negation is handled directly by `parse_num` (e.g. "-3"). If we
     // reach here with a leading '-', the operand is not a plain number, so
     // negation of arbitrary expressions is unsupported.
+    // Names may be dotted (`pygame.draw.rect`); the whole spelling is kept and
+    // resolved by the codegen backend, which treats a bound head as a receiver.
     let mut end = pos;
-    while end < i.len()
-        && i.chars()
-            .nth(end)
-            .is_some_and(|c| c.is_alphanumeric() || c == '_')
-    {
-        end += 1;
+    while end < i.len() {
+        let c = match i[end..].chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+        if c.is_alphanumeric() || c == '_' {
+            end += c.len_utf8();
+            continue;
+        }
+        if c == '.'
+            && i[end + 1..]
+                .chars()
+                .next()
+                .is_some_and(|n| n.is_alphanumeric() || n == '_')
+        {
+            end += 1;
+            continue;
+        }
+        break;
     }
     if end > pos {
         return Ok((Expr::Variable(i[pos..end].to_string()), end));
@@ -185,9 +200,12 @@ pub fn parse_block(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         if rest.is_empty() {
             break;
         }
+        // `parse_expr` reports offsets relative to `rest`, so shift them back
+        // into `inner` before advancing.
+        let base = cur + (inner[cur..].len() - rest.len());
         let (expr, end) = parse_expr(rest, 0)?;
         elems.push(expr);
-        cur = end;
+        cur = base + end;
         let after = &inner[cur..].trim_start();
         if after.is_empty() {
             break;
@@ -200,7 +218,12 @@ pub fn parse_block(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         }
         cur += 1;
     }
-    Ok((Expr::Block(elems), pos + bs + 1 + close + 1))
+    let total_end = pos + bs + 1 + close + 1;
+    // `(x)` is just a grouped expression; only real sequences become blocks.
+    if elems.len() == 1 {
+        return Ok((elems.pop().unwrap(), total_end));
+    }
+    Ok((Expr::Block(elems), total_end))
 }
 
 pub fn parse_loop(i: &str, pos: usize) -> Result<(Expr, usize), String> {
@@ -233,11 +256,8 @@ pub fn parse_loop(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         return Err("Unbalanced ( in loop condition".to_string());
     }
     let cond_str = after_cond_open[..cond_close].trim();
-    let (cond_expr, _) = if cond_str.starts_with('(') && cond_str.ends_with(')') {
-        parse_expr(cond_str, 0)?
-    } else {
-        parse_value(cond_str, 0)?
-    };
+    // Conditions are full expressions: calls (`alive()`), comparisons, blocks.
+    let (cond_expr, _) = parse_expr(cond_str, 0)?;
     // The body starts after the condition's closing ')'
     let body_start_in_r = cond_start + 1 + cond_close + 1;
     let body_content = &r[body_start_in_r..];
@@ -267,7 +287,8 @@ pub fn parse_loop(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         return Err("Unbalanced ( in loop body".to_string());
     }
     let body = body_after_open[..bend].trim();
-    let (body_expr, _) = parse_value(body, 0)?;
+    // The body is a full expression: a call, a block, if/else, or a nested loop.
+    let (body_expr, _) = parse_expr(body, 0)?;
     let offset = if i[pos..].starts_with("loop ") { 5 } else { 4 };
     let total = offset + body_start_in_r + ws_len + 1 + bend + 1;
     Ok((
@@ -308,11 +329,8 @@ pub fn parse_if(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         return Err("Unbalanced ( in if condition".to_string());
     }
     let c = after_cond_open[..cond_close].trim();
-    let (cexpr, _) = if c.starts_with('(') && c.ends_with(')') {
-        parse_expr(c, 0)?
-    } else {
-        parse_value(c, 0)?
-    };
+    // Conditions are full expressions: `if(a < b)`, `if(alive())`, `if((x, y))`.
+    let (cexpr, _) = parse_expr(c, 0)?;
     // Track absolute position in `r` after the condition's ')'
     let mut rpos = cond_open + 1 + cond_close + 1;
     // Skip whitespace to find the then-branch's '('
@@ -602,29 +620,6 @@ pub fn parse_expr(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     {
         return parse_update(i, pos);
     }
-    if i[pos..].starts_with("(") {
-        let mut depth = 1usize;
-        let mut p = 1;
-        while p < i.len() && depth > 0 {
-            match i.chars().nth(p) {
-                Some('(') => depth += 1,
-                Some(')') => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                Some(_) => {}
-                None => break,
-            }
-            p += 1;
-        }
-        if depth != 0 {
-            return Err("Unbalanced (".to_string());
-        }
-        let (inner, _) = parse_expr(&i[pos + 1..p], 0)?;
-        return parse_binop_rhs(i, skip_ws(i, p + 1), inner, 0);
-    }
     let (left, end) = parse_primary(i, pos)?;
     return parse_binop_rhs(i, end, left, 0);
 }
@@ -659,7 +654,10 @@ fn parse_primary(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         if depth != 0 {
             return Err("Unbalanced (".to_string());
         }
-        let (inner, _) = parse_expr(&i[pos + 1..p], 0)?;
+        // A parenthesised group is a block: `(a, b, c)` runs each element in
+        // order and yields the last, so press code can sequence steps inside
+        // if/else, loop, let and def bodies.
+        let (inner, _) = parse_block(i, pos)?;
         return Ok((inner, p + 1));
     }
     let (first, end) = parse_value(i, pos)?;
@@ -696,8 +694,11 @@ fn parse_at_lang_suffix(
     let _at_in_rest = rest.chars().next().unwrap();
     let lang_start = call_end + (i[call_end..].len() - rest.len()) + 1;
     let lang_start = skip_ws(i, lang_start);
+    // The language token ends at whitespace, a quote, or the end of the call
+    // we are nested in (`f(tuple(1, 2)@python, 3)`).
     let lang_end = i[lang_start..]
-        .find(|c: char| c.is_whitespace() || c == '"')
+        .find(|c: char| c.is_whitespace() || c == '"' || c == ',' || c == ')')
+        .map(|offset| lang_start + offset)
         .unwrap_or(i.len());
     let language = i[lang_start..lang_end].trim().to_string();
     if language.is_empty() {
@@ -805,8 +806,15 @@ fn parse_binop_rhs(
                 break;
             }
             let op2_pos = right_end + (i[right_end..].len() - rest2.len());
-            let (r2, r2end) = parse_binop_rhs(i, skip_ws(i, op2_pos + op2_len), right, prec2 + 1)?;
-            right = r2;
+            let rhs_after_op = skip_ws(i, op2_pos + op2_len);
+            let (r2, r2end) = parse_primary(i, rhs_after_op)?;
+            // A tighter operator keeps its own left operand: `1 > 2 - 1` must
+            // read as `1 > (2 - 1)`, not `1 > 1`.
+            right = Expr::BinaryOp {
+                op: op2,
+                left: Box::new(right),
+                right: Box::new(r2),
+            };
             right_end = r2end;
         }
         left = Expr::BinaryOp {

@@ -1,40 +1,99 @@
-steal( pygame @ python "true" )
-print("Press Pong")
-print("A pong game written in press, with pygame stolen from python")
-print("Controls: W/S or Up/Down move the left paddle; first to 5 wins")
+steal( pygame @ python )
 
-def screen_w()(640)
-def screen_h()(480)
-def paddle_w()(10)
-def paddle_h()(80)
-def paddle_speed()(8)
-def ball_size()(10)
-def fps()(60)
+# Press Pong. `steal( pygame @ python )` records the dependency, `rho build`
+# installs pygame into pressCACHE/python, and every `...@python` call below runs
+# in the real interpreter that owns the window.
+#
+# Mutable state lives in a bridge cell (`st`) because press bindings are
+# single-assignment values: `get`/`set` move numbers in and out of the cell.
+# Cell layout:
+#   0 left paddle y      1 ball x            2 ball y        3 ball vx
+#   4 ball vy            5 left score        6 right score   7 right paddle y
+#   8 paddle direction   9 right paddle direction
 
-def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))
-def paddle_up(y)(clamp(y - paddle_speed(),0,screen_h() - paddle_h()))
-def paddle_down(y)(clamp(y + paddle_speed(),0,screen_h() - paddle_h()))
-def ball_left(bx)(if(bx < 0)(true)else(false))
-def ball_right(bx)(if(bx > screen_w() - ball_size())(true)else(false))
-def hits_paddle(bx,by,px,py)(if(bx <= px + paddle_w())(if(by + ball_size() >= py)(if(by <= py + paddle_h())(true)else(false))else(false))else(false))
-def bounce_x(bx,vx)(if(bx + vx > screen_w() - ball_size())(bx - vx)else(if(bx + vx < 0)(bx - vx)else(bx + vx)))
-def bounce_y(by,vy)(if(by + vy > screen_h() - ball_size())(by - vy)else(if(by + vy < 0)(by - vy)else(by + vy)))
-def play_rally(bx,by,vx,vy,px,py,frames)(if(frames > 0)((print(bx),print(by),play_rally(bounce_x(bx,vx),bounce_y(by,vy),vx,vy,px,paddle_down(py),frames - 1)))else(print("rally over")))
+def sw()(640)
+def sh()(480)
+def pw()(12)
+def ph()(84)
+def bs()(12)
+def step()(7)
+def ai_step()(5)
 
-def init_window()(pygame_init()@python)
-def open_window()(set_mode(screen_w(),screen_h())@python)
-def set_caption_text()(set_caption("Press Pong")@python)
-def draw_paddle(px,py)(draw_rect(px,py,paddle_w(),paddle_h())@python)
-def draw_ball(bx,by)(draw_rect(bx,by,ball_size(),ball_size())@python)
-def clock_tick(clock)(tick(clock,fps())@python)
-def pressed(key)(key_pressed(key)@python)
+def clamp(v, lo, hi)(if(v < lo)(lo)else(if(v > hi)(hi)else(v)))
+def absn(v)(if(v < 0)(0 - v)else(v))
+def ai_dir(by, py)(if(by < py)(0 - ai_step())else(if(by > py + ph())(ai_step())else(0)))
 
-init_window()
-open_window()
-set_caption_text()
-print("simulating one rally:")
-play_rally(320,240,6,4,20,200,8)
-print("left edge scored:")
-print(ball_left(0 - ball_size()))
-print("right edge scored:")
-print(ball_right(screen_w()))
+def key_down(k)(key(k)@python)
+def cell(st, i)(get(st, i)@python)
+def put(st, i, v)(set(st, i, v)@python)
+def alive_now()(alive()@python)
+
+def window()(pygame.display.set_mode(tuple(sw(), sh())@python)@python)
+def box(screen, r, g, b, x, y, w, h)(pygame.draw.rect(screen, tuple(r, g, b)@python, tuple(x, y, w, h)@python)@python)
+def midline(screen)(pygame.draw.line(screen, tuple(70, 70, 95)@python, tuple(sw() / 2, 0)@python, tuple(sw() / 2, sh())@python, 3)@python)
+def wait()(pygame.time.delay(16)@python)
+
+def seed(st)(
+  (
+    put(st, 0, 210),
+    put(st, 1, 320),
+    put(st, 2, 240),
+    put(st, 3, 6),
+    put(st, 4, 4),
+    put(st, 5, 0),
+    put(st, 6, 0),
+    put(st, 7, 200),
+    put(st, 8, 0),
+    put(st, 9, 0)
+  )
+)
+
+def reset_ball(st, towards)(
+  (
+    put(st, 1, 320),
+    put(st, 2, 240),
+    put(st, 3, towards * 6),
+    put(st, 4, 4)
+  )
+)
+
+# One frame: input, movement, collision, scoring, then the pygame draw calls.
+def frame(screen, st)(
+  (
+    put(st, 8, 0),
+    if((key_down(119)))(put(st, 8, 0 - step()))else(0),
+    if((key_down(1073741906)))(put(st, 8, 0 - step()))else(0),
+    if((key_down(115)))(put(st, 8, step()))else(0),
+    if((key_down(1073741905)))(put(st, 8, step()))else(0),
+    put(st, 0, clamp(cell(st, 0) + cell(st, 8), 0, sh() - ph())),
+    put(st, 9, ai_dir(cell(st, 2), cell(st, 7))),
+    put(st, 7, clamp(cell(st, 7) + cell(st, 9), 0, sh() - ph())),
+    put(st, 1, cell(st, 1) + cell(st, 3)),
+    put(st, 2, cell(st, 2) + cell(st, 4)),
+    if((cell(st, 2) < 0))(put(st, 4, absn(cell(st, 4))))else(0),
+    if((cell(st, 2) > sh() - bs()))(put(st, 4, 0 - absn(cell(st, 4))))else(0),
+    put(st, 2, clamp(cell(st, 2), 0, sh() - bs())),
+    if((cell(st, 1) <= pw() + 20))(if((cell(st, 2) + bs() >= cell(st, 0)))(if((cell(st, 2) <= cell(st, 0) + ph()))(put(st, 3, absn(cell(st, 3))))else(0))else(0))else(0),
+    if((cell(st, 1) + bs() >= sw() - pw() - 20))(if((cell(st, 2) + bs() >= cell(st, 7)))(if((cell(st, 2) <= cell(st, 7) + ph()))(put(st, 3, 0 - absn(cell(st, 3))))else(0))else(0))else(0),
+    if((cell(st, 1) < 0))((put(st, 6, cell(st, 6) + 1), reset_ball(st, 1)))else(0),
+    if((cell(st, 1) > sw() - bs()))((put(st, 5, cell(st, 5) + 1), reset_ball(st, 0 - 1)))else(0),
+    box(screen, 14, 14, 22, 0, 0, sw(), sh()),
+    midline(screen),
+    box(screen, 80, 200, 130, 20, 18, cell(st, 5) * 24, 10),
+    box(screen, 200, 120, 80, sw() - 44, 18, cell(st, 6) * 24, 10),
+    box(screen, 235, 235, 250, 24, cell(st, 0), pw(), ph()),
+    box(screen, 235, 235, 250, sw() - pw() - 24, cell(st, 7), pw(), ph()),
+    box(screen, 250, 220, 90, cell(st, 1), cell(st, 2), bs(), bs()),
+    wait()
+  )
+)
+
+pygame.init()@python
+pygame.display.set_caption("Press Pong")@python
+let(screen = window(), st = state(12)@python;
+  (
+    seed(st),
+    loop((alive_now()))( frame(screen, st) ),
+    print("Press Pong closed")
+  )
+)

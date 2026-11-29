@@ -1,4 +1,5 @@
 mod ecosystem;
+mod pybridge;
 
 use ecosystem::{LanguageDef, RhoEntry, RhoList};
 use rayon::prelude::*;
@@ -88,35 +89,26 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 /// A `@ language` after the closing paren is rejected.
 fn extract_steal_entries(text: &str) -> Result<Vec<RhoEntry>, String> {
     let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("steal(") {
-        let after = &rest[start + 5..];
-        if !after.starts_with("(") {
-            rest = &rest[start + 5..];
+    // Only real statements count: comment lines that mention `steal(...)` in
+    // prose must not be mistaken for dependencies.
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with("steal(") {
             continue;
         }
-        let inner = &after[1..];
-        let paren_end = match inner.find(')') {
+        let after_open = &line["steal(".len()..];
+        let paren_end = match after_open.find(')') {
             Some(i) => i,
-            None => {
-                rest = &rest[start + 5..];
-                continue;
-            }
+            None => return Err("Expected `)` to end steal()".to_string()),
         };
-        let paren_content = inner[..paren_end].trim();
-        let after_paren_text = inner[paren_end + 1..]
-            .split('\n')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let paren_content = after_open[..paren_end].trim();
+        let after_paren_text = after_open[paren_end + 1..].trim();
         if !after_paren_text.is_empty() {
             return Err(
                 "Expected `)` to end steal() — extra text after parens is not allowed; `@ language` must be inside the parens, e.g. steal( lib @ python )".to_string(),
             );
         }
-        let entry = parse_steal_inner(paren_content)?;
-        out.push(entry);
-        rest = &after[paren_end + 1..];
+        out.push(parse_steal_inner(paren_content)?);
     }
     Ok(out)
 }
@@ -340,6 +332,10 @@ fn build_with_llvm(root: &Path) -> Result<PathBuf, String> {
     let s = root.join("press.s");
     let out = root.join("press");
 
+    // The C runtime that backs `func(args)@lang`, and the Python bridge the
+    // generated executable starts on its first foreign call.
+    let runtime = pybridge::write_runtime(root)?;
+
     // `llc` defaults to the static relocation model, while gcc/clang on both
     // Linux and macOS produce PIE executables by default; linking the two
     // fails with "relocation R_X86_64_32 ... can not be used when making a PIE
@@ -364,10 +360,12 @@ fn build_with_llvm(root: &Path) -> Result<PathBuf, String> {
     let gcc = Command::new("gcc")
         .args([
             s.to_str().unwrap(),
+            runtime.to_str().unwrap(),
             "-o",
             out.to_str().unwrap(),
             "-O2",
             "-no-pie",
+            "-lm",
         ])
         .status()
         .map_err(|e| format!("linker invocation failed (is gcc/cc on PATH?): {}", e))?;

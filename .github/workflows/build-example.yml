@@ -7,8 +7,9 @@ name: Build press example (pong)
 #
 # press links against LLVM 21 (`inkwell`/`llvm-sys` pin the 21.1 API), so LLVM 21
 # is still installed in the example job: `rho build` shells out to `llc` and a
-# `gcc`-style driver to turn the emitted IR into an executable. LLVM_SYS_211_PREFIX
-# is only needed while compiling press itself, so it is not set here.
+# `gcc`-style driver to turn the emitted IR plus the generated `press_rt.c` into
+# an executable. LLVM_SYS_211_PREFIX is only needed while compiling press itself,
+# so it is not set here.
 #
 # Windows is not in the matrix yet: `rho build` runs install commands through
 # `sh` and links the generated assembly with a `gcc`-style driver, and Windows
@@ -85,12 +86,15 @@ jobs:
           ls -la target/release/presslang target/release/rho
           target/release/rho help
 
-      # The example declares `steal( pygame @ python "true" )`, so `rho build`
-      # never installs pygame into the sandbox and the generated `press` binary
-      # only routes foreign calls through the stub bridge. Installing pygame
-      # system-wide is therefore not needed, and fails on both runners: Ubuntu
-      # 26.04 ships Python 3.14 (no pygame wheel, so it tries to build against a
-      # missing SDL2) and Homebrew's Python is externally managed (PEP 668).
+      # The example declares `steal( pygame @ python )`, so `rho build` installs
+      # pygame into `example/pressCACHE/python` with `pip install --target`.
+      # 3.12 is pinned because pygame ships wheels for it; the runners' default
+      # Python (3.14 on Ubuntu 26.04, Homebrew's PEP 668 Python on macOS) is not
+      # covered by a pygame wheel.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Check Python toolchain
         run: python3 -m pip --version
 
@@ -98,8 +102,14 @@ jobs:
         working-directory: example
         run: ../target/release/rho build
 
-      - name: Run the press Pong example
+      # The game needs a display and a player, so CI runs it headless: SDL's dummy
+      # driver keeps the window calls working and PRESS_PONG_LIMIT_MS ends the
+      # press loop after half a second.
+      - name: Run the press Pong example (headless)
         working-directory: example
+        env:
+          SDL_VIDEODRIVER: dummy
+          PRESS_PONG_LIMIT_MS: '500'
         run: ./press
 
       - name: Upload the press Pong example

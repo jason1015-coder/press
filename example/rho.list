@@ -4,7 +4,7 @@
       {
         "language": "python",
         "library": "pygame",
-        "command": "true"
+        "command": null
       }
     ]
   }

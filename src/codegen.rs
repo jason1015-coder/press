@@ -17,6 +17,93 @@ use std::collections::HashMap;
 /// never be freed. `press_retain`/`press_release` treat this as a no-op.
 const IMMORTAL_RC: u64 = i64::MAX as u64;
 
+/// Split press source into statements: one expression each, joined across
+/// newlines while parentheses are still open, with `#` comments removed.
+///
+/// A `def` or `let` body therefore reads naturally over several lines:
+///
+/// ```text
+/// def frame(st)(
+///   (
+///     put(st, 0, 1),   # first step
+///     put(st, 1, 2)
+///   )
+/// )
+/// ```
+pub fn press_statements(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut depth = 0i32;
+
+    for raw in source.lines() {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        // Drop a trailing comment, but not a `#` inside a string literal.
+        let mut cut = raw.len();
+        let mut in_str = false;
+        let mut escaped = false;
+        for (idx, c) in raw.char_indices() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match c {
+                '"' => in_str = true,
+                '#' => {
+                    cut = idx;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let line = raw[..cut].trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !buf.is_empty() {
+            buf.push(' ');
+        }
+        buf.push_str(line);
+
+        in_str = false;
+        escaped = false;
+        for c in line.chars() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match c {
+                '"' => in_str = true,
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth <= 0 {
+            depth = 0;
+            out.push(std::mem::take(&mut buf));
+        }
+    }
+    if !buf.trim().is_empty() {
+        out.push(buf);
+    }
+    out
+}
+
 /// The runtime object header. Every press value is a pointer to one of these:
 ///
 /// ```text
@@ -102,14 +189,15 @@ impl<'ctx> Codegen<'ctx> {
         );
         let press_steal = module.add_function("press_steal", ps_ty, None);
 
+        // `press_foreign(name, language, receiver, args, argc)` is defined by the
+        // C runtime `rho build` links next to the generated assembly; it owns the
+        // foreign-call bridge (for `@python`, a long-lived interpreter).
         let pf_ty = i8_ptr.fn_type(
             &[
                 i8_ptr.into(),
                 i8_ptr.into(),
                 i8_ptr.into(),
-                i64.into(),
                 i8_ptr.into(),
-                i64.into(),
                 i64.into(),
             ],
             false,
@@ -153,7 +241,6 @@ impl<'ctx> Codegen<'ctx> {
         cg.build_press_print_body();
         cg.build_press_truthy_body();
         cg.build_press_steal_body();
-        cg.build_press_foreign_body();
         cg.build_press_println_body();
         cg
     }
@@ -163,10 +250,10 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     pub fn compile_entry(&mut self, source: &str) -> Result<(), String> {
-        let lines: Vec<&str> = source.lines().collect();
+        let statements = press_statements(source);
         let mut body_lines: Vec<Expr> = Vec::new();
         let mut fn_defs: Vec<(String, Vec<String>, Expr)> = Vec::new();
-        for line in &lines {
+        for line in &statements {
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -179,7 +266,7 @@ impl<'ctx> Codegen<'ctx> {
                 // `parse_def` expects the input to start with `def ` itself, so
                 // pass the whole line rather than a pre-stripped slice.
                 let (expr, _) = crate::parser::parse_def(line, 0, &mut env)
-                    .map_err(|e| format!("parse error in def: {}", e))?;
+                    .map_err(|e| format!("parse error in `{}`: {}", line.chars().take(60).collect::<String>(), e))?;
                 if let Expr::FunctionDef(name, params, body) = expr {
                     fn_defs.push((name, params, *body));
                 } else {
@@ -189,7 +276,10 @@ impl<'ctx> Codegen<'ctx> {
                 let (expr, end) = crate::parser::parse_expr(line, 0)
                     .map_err(|e| format!("parse error: {}", e))?;
                 if !line[end..].trim().is_empty() {
-                    return Err("trailing input after expression".into());
+                    return Err(format!(
+                        "trailing input after `{}`",
+                        line.chars().take(60).collect::<String>()
+                    ));
                 }
                 body_lines.push(expr);
             }
@@ -299,13 +389,15 @@ impl<'ctx> Codegen<'ctx> {
             bound.push(pval);
         }
         let body_val = self.compile_expr(body)?;
-        // Release the parameters' references before returning; the body result
-        // holds its own reference (loads retain), so it survives.
+        // The caller owns the returned value, so it needs a reference of its own
+        // before the parameter references are dropped. Otherwise a body that
+        // simply returns a parameter would hand back a freed object.
+        let returned = self.call_retain(&body_val);
         for p in &bound {
             self.call_release(p);
         }
         self.builder
-            .build_return(Some(&body_val))
+            .build_return(Some(&returned))
             .map_err(|e| format!("return: {}", e))?;
         for (pname, prev) in saved {
             match prev {
@@ -548,31 +640,69 @@ impl<'ctx> Codegen<'ctx> {
                 args,
                 language,
             } => {
-                let func_ptr = self.string_ptr(function);
-                let lang_ptr = self.string_ptr(language);
+                // `obj.method(args)@lang` with `obj` bound in press code sends that
+                // value as the receiver; anything else is resolved inside the
+                // foreign ecosystem (`pygame.draw.rect` -> module `pygame`).
+                let (receiver, method) = match function.split_once('.') {
+                    Some((head, tail)) => match self.named_values.get(head) {
+                        Some(v) => {
+                            let p = match v {
+                                BasicValueEnum::PointerValue(p) => *p,
+                                _ => self.i8_ptr.const_null(),
+                            };
+                            (p, tail.to_string())
+                        }
+                        None => (self.i8_ptr.const_null(), function.clone()),
+                    },
+                    None => (self.i8_ptr.const_null(), function.clone()),
+                };
                 let mut arg_vals = Vec::new();
                 for a in args {
                     let v = self.compile_expr(a)?;
                     arg_vals.push(v);
                 }
-                // The bridge is a stub that does not retain the arguments, so
-                // release our references after marshalling.
-                for v in &arg_vals {
-                    self.call_release(v);
+                let count = arg_vals.len() as u32;
+                let arr_ty = self.i8_ptr.array_type(count.max(1));
+                let arr = self
+                    .builder
+                    .build_alloca(arr_ty, "fargs")
+                    .map_err(|e| format!("foreign args alloca: {}", e))?;
+                for (i, v) in arg_vals.iter().enumerate() {
+                    let slot = unsafe {
+                        self.builder.build_gep(
+                            arr_ty,
+                            arr,
+                            &[
+                                self.i32.const_int(0, false),
+                                self.i32.const_int(i as u64, false),
+                            ],
+                            "farg",
+                        )
+                    }
+                    .map_err(|e| format!("foreign args gep: {}", e))?;
+                    let p = match v {
+                        BasicValueEnum::PointerValue(p) => *p,
+                        _ => self.i8_ptr.const_null(),
+                    };
+                    self.builder
+                        .build_store(slot, p)
+                        .map_err(|e| format!("foreign args store: {}", e))?;
                 }
-                let total_args = self.i64.const_int(arg_vals.len() as u64, false);
-                let args = vec![
-                    BasicMetadataValueEnum::PointerValue(func_ptr),
+
+                let name_ptr = self.string_ptr(&method);
+                let lang_ptr = self.string_ptr(language);
+                let call_args = [
+                    BasicMetadataValueEnum::PointerValue(name_ptr),
                     BasicMetadataValueEnum::PointerValue(lang_ptr),
-                    BasicMetadataValueEnum::PointerValue(self.i8_ptr.const_null()),
-                    BasicMetadataValueEnum::IntValue(self.i64.const_int(0, false)),
-                    BasicMetadataValueEnum::PointerValue(self.i8_ptr.const_null()),
-                    BasicMetadataValueEnum::IntValue(self.i64.const_int(0, false)),
-                    BasicMetadataValueEnum::IntValue(total_args),
+                    BasicMetadataValueEnum::PointerValue(receiver),
+                    BasicMetadataValueEnum::PointerValue(arr),
+                    BasicMetadataValueEnum::IntValue(
+                        self.i64.const_int(arg_vals.len() as u64, false),
+                    ),
                 ];
                 let call = self
                     .builder
-                    .build_call(self.press_foreign.clone(), &args, "foreign")
+                    .build_call(self.press_foreign.clone(), &call_args, "foreign")
                     .map_err(|e| format!("press_foreign: {}", e))?;
                 match call.try_as_basic_value() {
                     ValueKind::Basic(bv) => Ok(bv),
@@ -1435,73 +1565,6 @@ impl<'ctx> Codegen<'ctx> {
         let g = self
             .module
             .add_global(self.val_type.clone(), None, "steal_obj");
-        g.set_initializer(&obj);
-        g.set_constant(true);
-        let res = self.bitcast_obj(g.as_pointer_value());
-        self.builder
-            .build_return(Some(&res.as_basic_value_enum()))
-            .unwrap();
-    }
-
-    fn build_press_foreign_body(&self) {
-        // The single integration point for `func(args)@lang`.
-        // It is compiled into the binary; the interpreter no longer handles
-        // foreign calls. For now this bridge is stubbed: it routes the call
-        // through the installed library table and returns a stub result.
-        let entry = self
-            .ctx
-            .append_basic_block(self.press_foreign.clone(), "entry");
-        self.builder.position_at_end(entry);
-        let func_ptr = self.press_foreign.get_first_param().unwrap();
-        let lang_ptr = self.press_foreign.get_nth_param(1).unwrap();
-        let total_args = self.press_foreign.get_nth_param(6).unwrap();
-
-        let func_ptr_p = match func_ptr {
-            BasicValueEnum::PointerValue(p) => p,
-            _ => unreachable!(),
-        };
-        let lang_ptr_p = match lang_ptr {
-            BasicValueEnum::PointerValue(p) => p,
-            _ => unreachable!(),
-        };
-        let total_args_iv = match total_args {
-            BasicValueEnum::IntValue(iv) => iv,
-            _ => unreachable!(),
-        };
-
-        let msg = self
-            .builder
-            .build_global_string_ptr("foreign call routed through press_foreign\n", "pf_msg")
-            .expect("pf_msg");
-        self.builder
-            .build_call(
-                self.printf.clone(),
-                &[BasicMetadataValueEnum::PointerValue(msg.as_pointer_value())],
-                "pf_dump",
-            )
-            .unwrap();
-        let fmt = self
-            .builder
-            .build_global_string_ptr("function=%.256s language=%.64s args=%ld\n", "pf_fmt")
-            .expect("pf_fmt");
-        self.builder
-            .build_call(
-                self.printf.clone(),
-                &[
-                    BasicMetadataValueEnum::PointerValue(fmt.as_pointer_value()),
-                    BasicMetadataValueEnum::PointerValue(func_ptr_p),
-                    BasicMetadataValueEnum::PointerValue(lang_ptr_p),
-                    BasicMetadataValueEnum::IntValue(total_args_iv),
-                ],
-                "pf_call",
-            )
-            .unwrap();
-
-        // Return an immortal string object with a null payload.
-        let obj = self.const_obj(IMMORTAL_RC, 2, 0.0, self.i8_ptr.const_null());
-        let g = self
-            .module
-            .add_global(self.val_type.clone(), None, "foreign_obj");
         g.set_initializer(&obj);
         g.set_constant(true);
         let res = self.bitcast_obj(g.as_pointer_value());
