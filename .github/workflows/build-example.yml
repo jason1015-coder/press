@@ -19,8 +19,7 @@ on:
     branches: [main, master]
     paths:
       - 'example/**'
-      - '.github/workflows/build-example.yml'
-      - '.github/workflows/build-compiler-rho.yml'
+      - '.github/workflows/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'src/**'
@@ -30,8 +29,7 @@ on:
     branches: [main, master]
     paths:
       - 'example/**'
-      - '.github/workflows/build-example.yml'
-      - '.github/workflows/build-compiler-rho.yml'
+      - '.github/workflows/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'src/**'
