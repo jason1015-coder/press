@@ -101,8 +101,8 @@ jobs:
         run: |
           mkdir -p smoke/pressSRC
           cat > smoke/pressSRC/main.pressl <<'EOF'
-          steal{ math @ python "true" }
-          def add(a, b){a + b}
+          steal( math @ python "true" )
+          def add(a, b)(a + b)
           print(add(2, 3))
           EOF
           ( cd smoke && ../target/release/rho build )

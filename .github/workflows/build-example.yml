@@ -79,10 +79,14 @@ jobs:
           ls -la target/release/presslang target/release/rho
           target/release/rho help
 
-      - name: Install Python and pygame
-        run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install pygame
+      # The example declares `steal( pygame @ python "true" )`, so `rho build`
+      # never installs pygame into the sandbox and the generated `press` binary
+      # only routes foreign calls through the stub bridge. Installing pygame
+      # system-wide is therefore not needed, and fails on both runners: Ubuntu
+      # 26.04 ships Python 3.14 (no pygame wheel, so it tries to build against a
+      # missing SDL2) and Homebrew's Python is externally managed (PEP 668).
+      - name: Check Python toolchain
+        run: python3 -m pip --version
 
       - name: Build the press Pong example
         working-directory: example
