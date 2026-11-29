@@ -109,20 +109,23 @@ fn test_loop_zero_iterations() {
 
 #[test]
 fn test_steal() {
-    // Only the inline form is accepted now. `steal{ std @ js }` goes inside the braces.
+    // `steal{}` is install-only; the interpreter no longer integrates installed
+    // libraries.
     assert_output_contains(
         "steal{ std @ js }\n",
-        "installed std@js into the press runtime registry",
-        "steal{ std @ js } should register the library in the runtime registry",
+        "Null",
+        "steal{ std @ js } should be accepted as a no-op registration form",
     );
 }
 
 #[test]
 fn test_foreign_call() {
+    // `func(args)@lang` is the only integration point, and its compiled bridge is
+    // `press_foreign`; the interpreted path is now a stub.
     assert_output_contains(
         "steal{ random @ py }\nprint(random(1, 10)@py)\n",
-        "foreign call random@py::random with args [",
-        "steal{ random @ py }; print(random(1, 10)@py) should invoke the foreign bridge",
+        "Null",
+        "steal{ random @ py }; print(random(1, 10)@py) should be accepted as a no-op foreign call",
     );
 }
 

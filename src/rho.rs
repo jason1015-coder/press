@@ -13,9 +13,8 @@ fn main() {
     }
     match args[1].as_str() {
         "help" => cmd_help(),
-        "init" => cmd_init().expect("rho init failed"),
         "build" => cmd_build(),
-        "deps" => cmd_deps(),
+
         "sandbox" => cmd_sandbox(&args[2..]),
         "get" => cmd_get(&args[2..]),
         _ => {
@@ -31,13 +30,11 @@ fn print_usage() {
     println!();
     println!("Usage:");
     println!("  rho help            Show this help");
-    println!("  rho deps            Scan .pressl files and print rho.list deps");
     println!(
         "  rho build           Generate rho.list, install deps into pressCACHE sandbox, LLVM-build"
     );
     println!("  rho sandbox <lang>  Print the sandbox path for a language");
     println!("  rho get <lib>@<lang>[ \"custom cmd\"]  Record a dependency (deprecated in favor of rho build)");
-    println!("  rho init            Initialize pressCACHE/ sandbox layout for all language flags");
 }
 
 fn cmd_help() {
@@ -106,9 +103,6 @@ fn extract_steal_entries(text: &str) -> Result<Vec<RhoEntry>, String> {
             }
         };
         let brace_content = inner[..brace_end].trim();
-        // Reject text after the closing brace on the same line — the outside-brace
-        // form is not allowed. Text on later lines is the rest of the program, not
-        // part of this `steal{}` form.
         let after_brace_text = inner[brace_end + 1..]
             .split('\n')
             .next()
@@ -182,7 +176,6 @@ fn parse_lang_and_command(rest: &str) -> Result<(String, Option<String>), String
     Ok((lang, command))
 }
 
-/// Write rho.list from entries, grouped by language.
 fn write_rho_list(root: &Path, entries: &[RhoEntry]) -> Result<RhoList, String> {
     let mut list = RhoList::new();
     for e in entries {
@@ -195,7 +188,6 @@ fn write_rho_list(root: &Path, entries: &[RhoEntry]) -> Result<RhoList, String> 
     Ok(list)
 }
 
-/// Load an existing rho.list if present.
 fn load_rho_list(root: &Path) -> Result<RhoList, String> {
     let path = root.join("rho.list");
     if !path.exists() {
@@ -203,44 +195,6 @@ fn load_rho_list(root: &Path) -> Result<RhoList, String> {
     }
     let text = fs::read_to_string(&path).map_err(|e| format!("failed to read rho.list: {}", e))?;
     serde_json::from_str(&text).map_err(|e| format!("failed to parse rho.list: {}", e))
-}
-
-fn cmd_deps() {
-    let root = project_root();
-    let entries = match scan_pressl_files(&root) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("Error scanning .pressl files: {}", e);
-            std::process::exit(1);
-        }
-    };
-    if entries.is_empty() {
-        println!("No steal{{}} dependencies found in .pressl files.");
-        return;
-    }
-    let list = match write_rho_list(&root, &entries) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("Error writing rho.list: {}", e);
-            std::process::exit(1);
-        }
-    };
-    println!(
-        "rho.list written with {} language(s) and {} dependency entr/ies.",
-        list.languages.len(),
-        entries.len()
-    );
-    for (lang, vec) in &list.languages {
-        println!("{}:", lang);
-        for e in vec {
-            let extra = if let Some(cmd) = &e.command {
-                format!("  (custom: {})", cmd)
-            } else {
-                String::new()
-            };
-            println!("  - {}@{} {}", e.library, lang, extra);
-        }
-    }
 }
 
 fn cmd_build() {
@@ -255,7 +209,6 @@ fn run_build() -> Result<(), String> {
     let sandbox = RhoList::sandbox_dir(&root);
     fs::create_dir_all(&sandbox).map_err(|e| format!("failed to create pressCACHE/: {}", e))?;
 
-    // 1. Generate rho.list from .pressl files.
     let entries = scan_pressl_files(&root)?;
     let list = write_rho_list(&root, &entries)?;
 
@@ -271,7 +224,6 @@ fn run_build() -> Result<(), String> {
         }
     }
 
-    // 2. LLVM build.
     let out = build_with_llvm(&root)?;
     println!("Build successful: {}", out.display());
     Ok(())
@@ -279,35 +231,7 @@ fn run_build() -> Result<(), String> {
 
 /// Create the pressCACHE layout and per-language sandbox dirs for all
 /// available and customizable language flags up front.
-fn cmd_init() -> Result<(), String> {
-    let root = project_root();
-    let sandbox = RhoList::sandbox_dir(&root);
-    fs::create_dir_all(&sandbox).map_err(|e| format!("failed to create pressCACHE/: {}", e))?;
 
-    let languages = ecosystem::environment_languages();
-    // Also create a sandbox dir for the open/custom language slot, because the
-    // standard allows any non-conflicting @lang flag.
-    let lang_names: Vec<String> = languages.iter().map(|l| l.key.clone()).collect();
-    for lang in &lang_names {
-        let lang_sandbox = RhoList::language_sandbox(&root, lang);
-        fs::create_dir_all(&lang_sandbox)
-            .map_err(|e| format!("failed to create sandbox for {}: {}", lang, e))?;
-    }
-
-    // The standard treats @lang as open-ended, so also ensure a reserved
-    // `custom` sandbox exists for user-defined languages that do not yet have
-    // a built-in key.
-    let custom_sandbox = RhoList::language_sandbox(&root, "custom");
-    fs::create_dir_all(&custom_sandbox)
-        .map_err(|e| format!("failed to create sandbox for custom: {}", e))?;
-
-    println!("pressCACHE/ sandbox layout initialized with {} language dir(s)", lang_names.len() + 1);
-    for lang in &lang_names {
-        println!("  {} -> {}", lang, RhoList::language_sandbox(&root, lang).display());
-    }
-    println!("  custom -> {}", custom_sandbox.display());
-    Ok(())
-}
 
 fn install_language_sandbox(root: &Path, lang: &str, entries: &[RhoEntry]) -> Result<(), String> {
     let def = match ecosystem::resolve_language(lang) {

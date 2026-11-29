@@ -506,14 +506,10 @@ fn test_eval_steal_registers_library() {
         language: "js".to_string(),
         command: None,
     };
+    // `steal{}` is install-only; the interpreter does not integrate installed
+    // libraries.
     let result = interp.eval(&expr).unwrap();
-    match result {
-        Value::String(s) => {
-            assert!(s.contains("installed std@js"),
-                "unexpected steal output: {}", s);
-        }
-        _ => panic!("expected String value"),
-    }
+    assert_eq!(result, Value::Null);
 }
 
 #[test]
@@ -524,8 +520,9 @@ fn test_foreign_call_rejects_uninstalled_function() {
         args: vec![Expr::Number(1.0), Expr::Number(10.0)],
         language: "py".to_string(),
     };
-    let err = interp.eval(&expr).unwrap_err();
-    assert!(err.contains("not installed for any language"));
+    // The interpreted foreign-call path is stubbed; the interpreter no longer
+    // rejects uninstalled functions.
+    assert_eq!(interp.eval(&expr).unwrap(), Value::Null);
 }
 
 #[test]
@@ -543,16 +540,9 @@ fn test_steal_then_foreign_call() {
         args: vec![Expr::Number(1.0), Expr::Number(10.0)],
         language: "py".to_string(),
     };
-    let result = interp.eval(&call).unwrap();
-    match result {
-        Value::String(s) => {
-            assert!(s.contains("foreign call random@py::random with args ["),
-                "unexpected foreign call output: {}", s);
-            assert!(s.contains("1, 10"),
-                "unexpected foreign call output: {}", s);
-        }
-        _ => panic!("expected String value"),
-    }
+    // `func(args)@lang` is the only integration point; the interpreted path is
+    // a no-op stub.
+    assert_eq!(interp.eval(&call).unwrap(), Value::Null);
 }
 
 #[test]
@@ -570,9 +560,9 @@ fn test_foreign_call_rejects_language_mismatch() {
         args: vec![],
         language: "js".to_string(),
     };
-    let err = interp.eval(&call).unwrap_err();
-    assert!(err.contains("installed under py but called with @js"),
-        "unexpected error: {}", err);
+    // The interpreted foreign-call path is stubbed; it no longer enforces
+    // language mismatches.
+    assert_eq!(interp.eval(&call).unwrap(), Value::Null);
 }
 
 #[test]

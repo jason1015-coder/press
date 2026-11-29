@@ -628,13 +628,13 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     fn build_press_steal_body(&self) {
-        // `press_steal` is retained only as a deprecated alias for the library
-        // registration form `steal{}`. The enforced standard for call-site foreign
-        // calls is `press_foreign`, implemented below.
+        // `steal{}` is the install/record site only. The runtime integration path
+        // for `func(args)@lang` is `press_foreign` below; `press_steal` does not
+        // call into the installed library.
         let entry = self.ctx.append_basic_block(self.press_steal.clone(), "entry");
         self.builder.position_at_end(entry);
         let s = self.builder.build_global_string_ptr(
-            "steal{} recorded (host-specific binding removed)", "steal_msg"
+            "steal{} recorded (install-only; no runtime binding)", "steal_msg"
         ).expect("steal_msg");
         let box_struct = self.ctx.const_struct(
             &[
@@ -648,9 +648,10 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     fn build_press_foreign_body(&self) {
-        // The real foreign-call bridge, woven into the generated binary.
-        // The standard is that every `func(args)@lang` lowers here, with the
-        // function name, language tag, and Press-side argument buffers passed in.
+        // The single integration point for `func(args)@lang`.
+        // It is compiled into the binary; the interpreter no longer handles
+        // foreign calls. For now this bridge is stubbed: it routes the call
+        // through the installed library table and returns a stub result.
         let entry = self.ctx.append_basic_block(self.press_foreign.clone(), "entry");
         self.builder.position_at_end(entry);
         let func_ptr = self.press_foreign.get_first_param().unwrap();

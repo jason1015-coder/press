@@ -86,9 +86,9 @@ pub enum Expr {
         args: Vec<Expr>,
         language: String,
     },
-    /// Library/binding registration form. Brings a library into the project under
-    /// a named ecosystem tag. The `@lang` on a `steal{}` form names the ecosystem;
-    /// a custom command is used when there is no universal package manager.
+    /// Library/binding registration form. `steal{}` only records the library and
+    /// language for install by `rho`; it does not integrate the library.
+    /// The runtime integration point for `func(args)@lang` is `ForeignCall` below.
     Steal {
         library: String,
         language: String,
@@ -166,9 +166,9 @@ pub fn expr_to_string(expr: &Expr) -> String {
             command,
         } => {
             if let Some(cmd) = command {
-                format!("steal{{}}{}@{} \"{}\"", library, language, cmd)
+                format!("steal{{}}{}@{} \"{}\" (install-only)", library, language, cmd)
             } else {
-                format!("steal{{}}{}@{}", library, language)
+                format!("steal{{}}{}@{} (install-only)", library, language)
             }
         }
         Expr::Loop { condition, body } => format!(
