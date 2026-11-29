@@ -102,6 +102,13 @@ jobs:
         working-directory: example
         run: ./press
 
+      - name: Upload the press Pong example
+        uses: actions/upload-artifact@v4
+        with:
+          name: press-pong-${{ matrix.os }}
+          path: example/press
+          retention-days: 7
+
       - name: Show build artifacts
         if: always()
         shell: bash
