@@ -15,10 +15,15 @@
 # installs are slow/flaky); it steals only from python's stdlib (`true` is a
 # no-op install command), which keeps the run fast while still exercising the
 # full rho pipeline: scan -> rho.list -> sandbox install -> LLVM build -> link.
+#
+# It is also callable (`workflow_call`) so downstream workflows, such as
+# build-example.yml, can build the compiler + rho once and then consume the
+# uploaded `press-binaries-<os>` artifacts instead of rebuilding them.
 
 name: Build compiler + rho
 
 on:
+  workflow_call:
   push:
     branches: [main, master]
     paths:
