@@ -2,21 +2,44 @@ use crate::expr::{BinOp, Expr, LetBinding, Value};
 use std::collections::HashMap;
 
 pub fn parse_num(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let bytes = i.as_bytes();
     let mut end = pos;
-    let mut neg = false;
-    if end < i.len() && i.chars().nth(end) == Some('-') {
-        neg = true;
+    if bytes.get(end) == Some(&b'-') {
         end += 1;
     }
-    while end < i.len() && i.chars().nth(end).is_some_and(|c| c.is_ascii_digit()) {
+    let mut digits = 0usize;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
         end += 1;
+        digits += 1;
     }
-    if end == pos {
+    if bytes.get(end) == Some(&b'.') {
+        end += 1;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
         return Err("Expected number".to_string());
     }
+    // Scientific notation: 6.674e-11, 1e308, 2E+3.
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let exp_start = end;
+        end += 1;
+        if matches!(bytes.get(end), Some(b'+' | b'-')) {
+            end += 1;
+        }
+        let exp_digits_start = end;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if end == exp_digits_start {
+            // `e` did not start an exponent after all (e.g. an identifier).
+            end = exp_start;
+        }
+    }
     let n: f64 = i[pos..end].parse().map_err(|_| "Bad number")?;
-    let v = if neg { -n } else { n };
-    Ok((Expr::Number(v), end))
+    Ok((Expr::Number(n), end))
 }
 
 pub fn parse_str(i: &str, pos: usize) -> Result<(Expr, usize), String> {
@@ -233,11 +256,7 @@ pub fn parse_loop(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         return Err("Unbalanced ( in loop condition".to_string());
     }
     let cond_str = after_cond_open[..cond_close].trim();
-    let (cond_expr, _) = if cond_str.starts_with('(') && cond_str.ends_with(')') {
-        parse_expr(cond_str, 0)?
-    } else {
-        parse_value(cond_str, 0)?
-    };
+    let (cond_expr, _) = parse_expr(cond_str, 0)?;
     // The body starts after the condition's closing ')'
     let body_start_in_r = cond_start + 1 + cond_close + 1;
     let body_content = &r[body_start_in_r..];
@@ -267,7 +286,7 @@ pub fn parse_loop(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         return Err("Unbalanced ( in loop body".to_string());
     }
     let body = body_after_open[..bend].trim();
-    let (body_expr, _) = parse_value(body, 0)?;
+    let (body_expr, _) = parse_expr(body, 0)?;
     let offset = if i[pos..].starts_with("loop ") { 5 } else { 4 };
     let total = offset + body_start_in_r + ws_len + 1 + bend + 1;
     Ok((
@@ -308,11 +327,7 @@ pub fn parse_if(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         return Err("Unbalanced ( in if condition".to_string());
     }
     let c = after_cond_open[..cond_close].trim();
-    let (cexpr, _) = if c.starts_with('(') && c.ends_with(')') {
-        parse_expr(c, 0)?
-    } else {
-        parse_value(c, 0)?
-    };
+    let (cexpr, _) = parse_expr(c, 0)?;
     // Track absolute position in `r` after the condition's ')'
     let mut rpos = cond_open + 1 + cond_close + 1;
     // Skip whitespace to find the then-branch's '('
@@ -391,11 +406,11 @@ pub fn parse_if(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     ))
 }
 
-/// Parse `steal( library @ language ["cmd"] )`.
+/// Parse `steal( library @ language [as alias] ["cmd"] )`.
 ///
-/// Only the inline form is accepted: the `@ language` (and optional
-/// `"cmd"`) must appear inside the parens. The `steal( lib ) @ lang`
-/// form is no longer valid and is rejected.
+/// Only the inline form is accepted: the `@ language` (plus an optional
+/// `as alias` and an optional `"cmd"`) must appear inside the parens.
+/// The `steal( lib ) @ lang` form is no longer valid and is rejected.
 pub fn parse_steal(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     let r = &i[pos + 5..];
     if !r.starts_with("(") {
@@ -428,11 +443,8 @@ pub fn parse_steal(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         return Err(format!("invalid library name: {}", library));
     }
 
-    let (language, command) = match after_at {
-        Some(after_at) if !after_at.is_empty() => {
-            let (lang, cmd) = parse_lang_and_command(after_at)?;
-            (lang, cmd)
-        }
+    let (language, alias, command) = match after_at {
+        Some(after_at) if !after_at.is_empty() => parse_lang_alias_and_command(after_at)?,
         _ => {
             return Err(
                 "expected `@ language` inside `steal()` — e.g. steal( lib @ python )".to_string(),
@@ -446,23 +458,86 @@ pub fn parse_steal(i: &str, pos: usize) -> Result<(Expr, usize), String> {
             library,
             language,
             command,
+            alias,
         },
         total_end,
     ))
 }
 
-/// After the first `@` in a foreign call: `language` is mandatory.
-/// In `steal{}` the same syntax is used, but a quoted `"cmd"` is allowed
-/// for languages that do not have a universal package manager.
-/// The language is the leading token (no whitespace and no double quote).
-/// If a double-quoted string follows (after optional whitespace), it is the
-/// custom command. Otherwise there is no custom command.
-fn parse_lang_and_command(rest: &str) -> Result<(String, Option<String>), String> {
+/// Parse `use( library @ language )` — pull a stolen library's members into
+/// scope without a full-module bind. No alias, no custom command.
+pub fn parse_use(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let r = &i[pos + 3..];
+    if !r.starts_with('(') {
+        return Err("Expected use(".to_string());
+    }
+    let r = &r[1..];
+    let paren_end = r.find(')').ok_or("Expected )")?;
+    let inside = r[..paren_end].trim();
+    let after_paren = r[paren_end + 1..].trim_start();
+    if !after_paren.is_empty() {
+        return Err(
+            "Expected \")\" to end use() — e.g. use( lib @ python )".to_string(),
+        );
+    }
+    let at = inside.find('@').ok_or(
+        "expected `@ language` inside `use()` — e.g. use( lib @ python )".to_string(),
+    )?;
+    let library = inside[..at].trim().to_string();
+    let language = inside[at + 1..].trim().to_string();
+    if library.is_empty() || language.is_empty() {
+        return Err("use() needs `library @ language`".to_string());
+    }
+    if language.contains(char::is_whitespace) || language.contains('"') {
+        return Err(format!("invalid language name: {}", language));
+    }
+    let total_end = pos + 3 + 1 + paren_end + 1;
+    Ok((Expr::Use { library, language }, total_end))
+}
+
+/// Language slot inside `steal()`: `language [as alias] ["cmd"]`.
+fn parse_lang_alias_and_command(rest: &str) -> Result<(String, Option<String>, Option<String>), String> {
+    let (language, after_lang) = parse_lang_token(rest)?;
+    let after_lang = after_lang.trim_start();
+    // Optional `as alias` — the alias is a bare word, not a quoted string.
+    let (alias, after_alias) = if strip_as_keyword(after_lang).is_some() {
+        let rest = strip_as_keyword(after_lang).unwrap().trim_start();
+        let alias_end = rest
+            .find(|c: char| c.is_whitespace() || c == '"')
+            .unwrap_or(rest.len());
+        let alias = rest[..alias_end].trim().to_string();
+        if alias.is_empty() || !alias.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return Err(format!("invalid alias name: {}", alias));
+        }
+        (Some(alias), rest[alias_end..].trim_start())
+    } else {
+        (None, after_lang)
+    };
+    let command = if let Some(first) = after_alias.chars().next() {
+        if first == '"' {
+            let close = after_alias[1..]
+                .find('"')
+                .ok_or("Expected closing quote for steal command")?
+                + 1;
+            Some(after_alias[1..close].to_string())
+        } else {
+            return Err(format!(
+                "unexpected text after steal(): \"{}\" — expected `as alias` or a quoted command",
+                after_alias
+            ));
+        }
+    } else {
+        None
+    };
+    Ok((language, alias, command))
+}
+
+/// Split the leading language token off `rest`; return it plus the remainder.
+fn parse_lang_token(rest: &str) -> Result<(String, &str), String> {
     let rest = rest.trim();
     if rest.is_empty() {
         return Err("Expected language after @".to_string());
     }
-    // Language token ends at the first whitespace or double quote.
     let lang_end = rest
         .find(|c: char| c.is_whitespace() || c == '"')
         .unwrap_or(rest.len());
@@ -470,22 +545,25 @@ fn parse_lang_and_command(rest: &str) -> Result<(String, Option<String>), String
     if language.is_empty() {
         return Err("Expected language after @".to_string());
     }
-    // After the language token, look for an optional quoted command.
-    let after_lang = rest[lang_end..].trim_start();
-    let command = if let Some(first) = after_lang.chars().next() {
-        if first == '"' {
-            let close = after_lang[1..]
-                .find('"')
-                .ok_or("Expected closing quote for steal command")?
-                + 1;
-            Some(after_lang[1..close].to_string())
-        } else {
-            None
-        }
+    Ok((language, &rest[lang_end..]))
+}
+
+/// If `rest` starts with the keyword `as` (followed by a boundary), return
+/// the remainder after it.
+fn strip_as_keyword(rest: &str) -> Option<&str> {
+    if !rest.starts_with("as") {
+        return None;
+    }
+    let tail = &rest[2..];
+    if tail.is_empty() {
+        return None;
+    }
+    let next = tail.chars().next().unwrap();
+    if next.is_whitespace() {
+        Some(tail)
     } else {
         None
-    };
-    Ok((language, command))
+    }
 }
 
 pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
@@ -583,6 +661,9 @@ pub fn parse_expr(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     }
     if i[pos..].starts_with("steal(") {
         return parse_steal(i, pos);
+    }
+    if i[pos..].starts_with("use(") {
+        return parse_use(i, pos);
     }
     if i[pos..].starts_with("import(") {
         return parse_import(i, pos);
