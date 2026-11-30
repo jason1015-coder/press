@@ -1,0 +1,8 @@
+key = "wasm"
+name = "WebAssembly"
+aliases = ["wat", "wasm32"]
+backend = "wasm"
+shim = "libpress_shim_wasm.so"
+shim_src = "shims/wasm/press_shim_wasm.cpp"
+shim_cxxflags = "-std=c++17 -O2 -fPIC -fvisibility=hidden ${WASMTIME_CFLAGS}"
+shim_ldflags = "${WASMTIME_LDFLAGS} -lstdc++"

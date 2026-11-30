@@ -1,0 +1,5 @@
+key = "go"
+name = "Go"
+manager = "go"
+install = "go get {lib}"
+tool = "go version"

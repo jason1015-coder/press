@@ -16,6 +16,12 @@ path = "src/main.rs"
 name = "rho"
 path = "src/rho.rs"
 
+[[bin]]
+name = "press_bench"
+path = "src/bench_bin.rs"
+
+
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

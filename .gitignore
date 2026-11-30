@@ -1,5 +1,6 @@
 /target
 /pressCACHE
+/bench/binaries
 
 # IDE
 .idea

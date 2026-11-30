@@ -241,3 +241,139 @@ fn arc_update_rebind_releases_old() {
         "Number(2)\n"
     );
 }
+
+// ---- Value representation regression --------------------------------------
+
+#[test]
+fn arithmetic_ir_has_no_heap_or_refcount_calls() {
+    // The single most useful regression test for the NaN-boxing migration:
+    // a pure numeric function must keep its values in registers. Runtime
+    // functions may still be defined (for strings/foreign calls), but the
+    // arithmetic path must never call them.
+    let ctx = Context::create();
+    let mut cg = Codegen::new(&ctx);
+    cg.compile_entry("def add1(x)(x + 1)\nadd1(41)\n")
+        .expect("compile_entry failed:");
+    let ir = cg.module().print_to_string().to_string();
+    let calls: Vec<&str> = ir
+        .lines()
+        .filter(|line| line.contains("call ") && !line.trim_start().starts_with("declare"))
+        .collect();
+    for forbidden in ["malloc", "press_alloc", "press_retain", "press_release", "free"] {
+        assert!(
+            !calls.iter().any(|call| call.contains(forbidden)),
+            "forbidden {} in calls: {:#?}",
+            forbidden,
+            calls
+        );
+    }
+    assert!(
+        calls.iter().any(|call| call.contains("@add1")),
+        "expected a call to the user function: {:#?}",
+        calls
+    );
+}
+
+#[test]
+fn numeric_functions_use_unboxed_f64_abi() {
+    // Part 3: a function whose parameters and result are known numeric must
+    // not pay a press_val bitcast at every call boundary.
+    let ctx = Context::create();
+    let mut cg = Codegen::new(&ctx);
+    cg.compile_entry("def add1(x)(x + 1)\nadd1(41)\n")
+        .expect("compile_entry failed:");
+    let ir = cg.module().print_to_string().to_string();
+    assert!(ir.contains("define double @add1(double"), "{}", ir);
+    let body = ir
+        .split("define double @add1")
+        .nth(1)
+        .unwrap()
+        .split("\n}\n")
+        .next()
+        .unwrap();
+    assert!(!body.contains("bitcast"), "unexpected boxing in add1: {}", body);
+}
+
+// ---- Native mutable state (Part 4) ----------------------------------------
+
+#[test]
+fn native_array_alloc_len_get_set() {
+    assert_eq!(run_compiled("update a = arr(5)\nlen(a)\n"), "Number(5)\n");
+    assert_eq!(
+        run_compiled("update a = arr(5)\nset(a, 0, 10)\nget(a, 0)\n"),
+        "Number(10)\n"
+    );
+    assert_eq!(
+        run_compiled(
+            "update a = arr(5)\nset(a, 0, 10)\nset(a, 1, 20)\nget(a, 0) + get(a, 1) + len(a)\n"
+        ),
+        "Number(35)\n"
+    );
+}
+
+#[test]
+fn native_array_oob_get_returns_null() {
+    assert_eq!(run_compiled("update a = arr(2)\nget(a, 99)\n"), "Null\n");
+}
+
+#[test]
+fn native_array_prints_length() {
+    assert_eq!(run_compiled("update a = arr(4)\na\n"), "Array(len 4)\n");
+}
+
+#[test]
+fn native_array_zero_init() {
+    // calloc zeroes the payload, and +0.0 is the specified fill value.
+    assert_eq!(run_compiled("update a = arr(3)\nget(a, 2)\n"), "Number(0)\n");
+}
+
+#[test]
+fn foreign_calls_get_per_site_cache_slots() {
+    // Part 6, step 1: each distinct language#function target gets its own
+    // private cache global; repeat calls to the same target share one slot.
+    let ctx = Context::create();
+    let mut cg = Codegen::new(&ctx);
+    cg.compile_entry(
+        "steal( random @ py )\nprint(random(1, 10)@py)\nprint(random(2, 3)@py)\nprint(other(4)@js)\n",
+    )
+    .expect("compile_entry failed:");
+    let ir = cg.module().print_to_string().to_string();
+    // Two distinct targets -> two cache globals.
+    assert!(ir.contains("@fcache_py_random_"), "missing py#random slot: {}", ir);
+    assert!(ir.contains("@fcache_js_other_"), "missing js#other slot: {}", ir);
+    // Each call passes its slot to press_foreign (5 args now).
+    let foreign_calls: Vec<&str> = ir.lines().filter(|l| l.contains("call i64 @press_foreign")).collect();
+    assert_eq!(foreign_calls.len(), 3, "{:#?}", foreign_calls);
+    for call in &foreign_calls {
+        assert!(call.contains("fcache_"), "call without cache slot: {}", call);
+    }
+    // Repeat calls to one target share the slot: only 2 globals for 3 calls.
+    let slots: Vec<&str> = ir.lines().filter(|l| l.contains("@fcache_") && l.contains("= private global")).collect();
+    assert_eq!(slots.len(), 2, "expected 2 cache slots, got {:#?}", slots);
+}
+
+#[test]
+fn nested_if_in_else_branch_verifies() {
+    // A nested if in the else arm ends in its own merge block; the outer
+    // phi must name that block, not the else entry, or llc rejects the IR.
+    assert_eq!(run_compiled("def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(5, 0, 10)\n"), "Number(5)\n");
+    assert_eq!(run_compiled("def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(0 - 5, 0, 10)\n"), "Number(0)\n");
+    assert_eq!(run_compiled("def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(50, 0, 10)\n"), "Number(10)\n");
+}
+
+#[test]
+fn recursive_numeric_call_is_tail_marked() {
+    let ctx = Context::create();
+    let mut cg = Codegen::new(&ctx);
+    cg.compile_entry(
+        "def countdown(n, total)(if(n < 1)(total)else(countdown(n - 1, total + 1)))\n\
+         countdown(3, 0)\n",
+    )
+    .expect("compile_entry failed:");
+    let ir = cg.module().print_to_string().to_string();
+    assert!(
+        ir.contains("tail call double @countdown"),
+        "missing tail marker: {}",
+        ir
+    );
+}

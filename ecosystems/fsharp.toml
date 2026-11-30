@@ -1,0 +1,4 @@
+key = "fsharp"
+name = "F#"
+manager = "dotnet"
+tool = "which dotnet"

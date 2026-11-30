@@ -18,6 +18,9 @@ pub struct Interp {
     pub env: Environment,
     #[allow(dead_code)]
     pub foreign: ForeignRegistry,
+    /// Module scope built by `crate::resolve::build_scope`, shared with
+    /// codegen so both resolve bare foreign calls identically.
+    pub scope: crate::resolve::Scope,
     /// Stack of module paths currently being imported, for cycle detection.
     pub import_stack: Vec<String>,
     /// When set, the current function call should return this value immediately.
@@ -32,9 +35,27 @@ impl Interp {
                 functions: HashMap::new(),
             },
             foreign: ForeignRegistry::default(),
+            scope: crate::resolve::Scope::default(),
             import_stack: Vec::new(),
             return_value: None,
         }
+    }
+
+    /// Install the module scope for bare-call resolution. Codegen runs the
+    /// same `build_scope` + `resolve_call` logic as a rewrite pass.
+    pub fn set_scope(&mut self, scope: crate::resolve::Scope) {
+        self.scope = scope;
+    }
+
+    /// Resolve a bare call name through the shared scope. `None` means press
+    /// (a def'd function); `Some` is the foreign target (stubbed to Null).
+    fn resolve_foreign(&self, name: &str) -> Option<crate::resolve::Target> {
+        if self.env.functions.contains_key(name) {
+            return None;
+        }
+        let press: std::collections::BTreeSet<String> =
+            self.env.functions.keys().cloned().collect();
+        crate::resolve::resolve_call(name, &self.scope, &press).ok()?
     }
 
     pub fn eval(&mut self, ex: &Expr) -> Result<Value, String> {
@@ -50,6 +71,9 @@ impl Interp {
                 .cloned()
                 .ok_or_else(|| format!("Unknown: {}", n)),
             Expr::FunctionCall(n, args) => {
+                if matches!(n.as_str(), "arr" | "len" | "get" | "set") {
+                    return self.eval_array_builtin(n, args);
+                }
                 if let Some(f) = self.env.functions.get(n) {
                     if args.len() != f.params.len() {
                         return Err(format!(
@@ -71,6 +95,11 @@ impl Interp {
                     } else {
                         Ok(result)
                     }
+                } else if self.resolve_foreign(n).is_some() {
+                    // Bare call resolved through the shared module scope to a
+                    // foreign target: same stub the explicit `f()@lang` path
+                    // takes (the interpreter does not integrate libraries).
+                    Ok(Value::Null)
                 } else {
                     panic!("Not implemented: external")
                 }
@@ -85,11 +114,8 @@ impl Interp {
                     Ok(Value::Null)
                 }
             }
-            Expr::Steal {
-                library: _,
-                language: _,
-                command: _,
-            } => Ok(Value::Null),
+            Expr::Steal { .. } => Ok(Value::Null),
+            Expr::Use { .. } => Ok(Value::Null),
             Expr::ForeignCall {
                 function: _,
                 args: _,
@@ -197,7 +223,7 @@ impl Interp {
                 let lines: Vec<&str> = source.lines().collect();
                 for line in &lines {
                     let line = line.trim();
-                    if line.is_empty() {
+                    if line.is_empty() || line.starts_with('#') {
                         continue;
                     }
                     if line.starts_with("def ") {
@@ -213,6 +239,7 @@ impl Interp {
                         let mut temp_interp = Interp {
                             env: imported_env,
                             foreign: ForeignRegistry::default(),
+                            scope: self.scope.clone(),
                             import_stack: self.import_stack.clone(),
                             return_value: None,
                         };
@@ -239,12 +266,76 @@ impl Interp {
         self.eval(body)
     }
 
+    fn eval_array_builtin(&mut self, name: &str, args: &[Expr]) -> Result<Value, String> {
+        match name {
+            "arr" => {
+                if args.len() != 1 {
+                    return Err(format!("arr() takes 1 arg, got {}", args.len()));
+                }
+                let n = to_f64(&self.eval(&args[0])?) as i64;
+                let n = n.max(0) as usize;
+                Ok(Value::Array(std::rc::Rc::new(std::cell::RefCell::new(
+                    vec![Value::Number(0.0); n],
+                ))))
+            }
+            "len" => {
+                if args.len() != 1 {
+                    return Err(format!("len() takes 1 arg, got {}", args.len()));
+                }
+                match self.eval(&args[0])? {
+                    Value::Array(a) => Ok(Value::Number(a.borrow().len() as f64)),
+                    Value::String(s) => Ok(Value::Number(s.len() as f64)),
+                    _ => Err("len() expects an array".to_string()),
+                }
+            }
+            "get" => {
+                if args.len() != 2 {
+                    return Err(format!("get() takes 2 args, got {}", args.len()));
+                }
+                let arr = self.eval(&args[0])?;
+                let idx = to_f64(&self.eval(&args[1])?) as i64;
+                match arr {
+                    Value::Array(a) => {
+                        let a = a.borrow();
+                        if idx < 0 || idx as usize >= a.len() {
+                            Ok(Value::Null)
+                        } else {
+                            Ok(a[idx as usize].clone())
+                        }
+                    }
+                    _ => Err("get() expects an array".to_string()),
+                }
+            }
+            "set" => {
+                if args.len() != 3 {
+                    return Err(format!("set() takes 3 args, got {}", args.len()));
+                }
+                let arr = self.eval(&args[0])?;
+                let idx = to_f64(&self.eval(&args[1])?) as i64;
+                let val = self.eval(&args[2])?;
+                match arr {
+                    Value::Array(a) => {
+                        let mut a = a.borrow_mut();
+                        if idx < 0 || idx as usize >= a.len() {
+                            return Err("set() index out of bounds".to_string());
+                        }
+                        a[idx as usize] = val.clone();
+                        Ok(val)
+                    }
+                    _ => Err("set() expects an array".to_string()),
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
     pub fn is_truthy(v: &Value) -> bool {
         match v {
             Value::Null => false,
             Value::Boolean(b) => *b,
             Value::Number(n) => *n != 0.0,
             Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.borrow().is_empty(),
         }
     }
 }
@@ -261,6 +352,7 @@ fn to_f64(v: &Value) -> f64 {
         }
         Value::Null => 0.0,
         Value::String(_) => 0.0,
+        Value::Array(a) => a.borrow().len() as f64,
     }
 }
 

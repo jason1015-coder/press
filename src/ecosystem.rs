@@ -7,27 +7,73 @@ use std::path::Path;
 /// an install command that can be run inside the project sandbox, and an
 /// optional per-entry custom command override that `steal{ lib @ lang "cmd" }`
 /// can provide.
+///
+/// The source of truth for the default registry is `ecosystems/*.toml`
+/// (Part 8: registry as data), embedded at compile time. There are no
+/// per-language Rust constructors anymore: adding language #19 is one file
+/// plus, if it needs one, a shim row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LanguageDef {
     pub key: String,
     pub name: String,
-
+    /// Alternate spellings accepted for this language (`py` for `python`).
+    #[serde(default)]
+    pub aliases: Vec<String>,
     /// Optional package manager label (pip, npm, cargo, go, ...).
+    #[serde(default)]
     pub manager: Option<String>,
 
     /// Command to run to install *one* dependency into the sandbox for this
     /// language. `{lib}` is replaced with the library name. This is used for
     /// auto-managed ecosystems (pip install, npm install, cargo add, ...).
+    /// TOML field name: `install`.
+    #[serde(default, rename = "install")]
     pub install_command_template: Option<String>,
 
     /// Whether the language toolchain is required to exist on the host at all.
     /// If `Some`, `rho build` will refuse when the tool is missing.
+    /// TOML field name: `tool`.
+    #[serde(default, rename = "tool")]
     pub tool_check: Option<String>,
+
+    /// Backend kind for the future shim (`engine` = embedded in-process,
+    /// `process` = persistent worker, `wasm` = wasmtime guest). Only `python`
+    /// names one today; the rest land with their Part 9 shims.
+    #[serde(default)]
+    pub backend: Option<String>,
+    /// Import snippet template (`import {lib}`). Used by `rho index` when an
+    /// `index` template exists; informational until Part 9.
+    #[serde(default)]
+    pub import_t: Option<String>,
+    /// Shim shared object name implementing `press_shim_<lang>`. The getter
+    /// symbol is derived from this (Part 6 step 2).
+    #[serde(default)]
+    pub shim: Option<String>,
+    /// Source file for the shim, relative to the press checkout. `rho build`
+    /// compiles it and links the object when this language is stolen.
+    #[serde(default)]
+    pub shim_src: Option<String>,
+    /// Extra compiler flags for the shim (C++ compiler, include dirs, ...).
+    #[serde(default)]
+    pub shim_cxxflags: Option<String>,
+    /// Extra linker flags needed by the shim runtime (`-lnode`, ...).
+    #[serde(default)]
+    pub shim_ldflags: Option<String>,
 }
 
 impl LanguageDef {
     pub fn by_key<'a>(languages: &'a [LanguageDef], key: &'a str) -> Option<&'a LanguageDef> {
         languages.iter().find(|l| l.key == key)
+    }
+
+    /// Look up by primary key *or* alias (`py` finds `python`).
+    pub fn by_key_or_alias<'a>(
+        languages: &'a [LanguageDef],
+        key: &'a str,
+    ) -> Option<&'a LanguageDef> {
+        languages
+            .iter()
+            .find(|l| l.key == key || l.aliases.iter().any(|a| a == key))
     }
 
     /// Command to install one library into a sandbox directory for this
@@ -39,232 +85,184 @@ impl LanguageDef {
     }
 }
 
+/// Parse one registry TOML document. The schema is intentionally tiny —
+/// flat `key = "value"` pairs plus `aliases = ["a", "b"]` — so the registry
+/// needs no general TOML dependency. Unknown keys are ignored to stay
+/// forward-compatible with Part 9 fields.
+pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
+    let mut key: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut aliases: Vec<String> = Vec::new();
+    let mut manager: Option<String> = None;
+    let mut install: Option<String> = None;
+    let mut tool: Option<String> = None;
+    let mut backend: Option<String> = None;
+    let mut import_t: Option<String> = None;
+    let mut shim: Option<String> = None;
+    let mut shim_src: Option<String> = None;
+    let mut shim_cxxflags: Option<String> = None;
+    let mut shim_ldflags: Option<String> = None;
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let eq = line.find('=').ok_or_else(|| {
+            format!("ecosystems TOML line {}: expected `key = value`", lineno + 1)
+        })?;
+        let k = line[..eq].trim();
+        let v = line[eq + 1..].trim();
+        match k {
+            "aliases" => aliases = parse_string_array(v).map_err(|e| {
+                format!("ecosystems TOML line {}: {}", lineno + 1, e)
+            })?,
+            "key" => key = Some(parse_string(v, lineno)?),
+            "name" => name = Some(parse_string(v, lineno)?),
+            "manager" => manager = Some(parse_string(v, lineno)?),
+            "install" => install = Some(parse_string(v, lineno)?),
+            "tool" => tool = Some(parse_string(v, lineno)?),
+            "backend" => backend = Some(parse_string(v, lineno)?),
+            "import_t" => import_t = Some(parse_string(v, lineno)?),
+            "shim" => shim = Some(parse_string(v, lineno)?),
+            "shim_src" => shim_src = Some(parse_string(v, lineno)?),
+            "shim_cxxflags" => shim_cxxflags = Some(parse_string(v, lineno)?),
+            "shim_ldflags" => shim_ldflags = Some(parse_string(v, lineno)?),
+            // `index` (member-listing template) and any future Part 9/10
+            // fields are accepted and ignored here; `rho index` consumes
+            // them once a language defines one.
+            _ => {}
+        }
+    }
+    Ok(LanguageDef {
+        key: key.ok_or("ecosystems TOML: missing `key`")?,
+        name: name.ok_or("ecosystems TOML: missing `name`")?,
+        aliases,
+        manager,
+        install_command_template: install,
+        tool_check: tool,
+        backend,
+        import_t,
+        shim,
+        shim_src,
+        shim_cxxflags,
+        shim_ldflags,
+    })
+}
+
+fn parse_string(v: &str, lineno: usize) -> Result<String, String> {
+    let v = v.trim();
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        Ok(v[1..v.len() - 1].to_string())
+    } else {
+        Err(format!(
+            "ecosystems TOML line {}: expected quoted string, got `{}`",
+            lineno + 1,
+            v
+        ))
+    }
+}
+
+fn parse_string_array(v: &str) -> Result<Vec<String>, String> {
+    let v = v.trim();
+    if !v.starts_with('[') || !v.ends_with(']') {
+        return Err(format!("expected `[\"a\", \"b\"]`, got `{}`", v));
+    }
+    let inner = v[1..v.len() - 1].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    inner
+        .split(',')
+        .map(|item| {
+            let item = item.trim();
+            if item.len() >= 2 && item.starts_with('"') && item.ends_with('"') {
+                Ok(item[1..item.len() - 1].to_string())
+            } else {
+                Err(format!("expected quoted string, got `{}`", item))
+            }
+        })
+        .collect()
+}
+
+/// Embedded default registry: the source of truth is `ecosystems/*.toml`.
+/// Adding a language is adding a file; no Rust changes.
+macro_rules! registry_tomls {
+    ($($file:literal),*) => {
+        vec![$(
+            parse_registry_toml(include_str!(concat!("../ecosystems/", $file)))
+                .expect(concat!("invalid embedded registry TOML: ", $file)),
+        )*]
+    };
+}
+
 /// All known language ecosystems.
 pub fn environment_languages() -> Vec<LanguageDef> {
-    vec![
-        language_python(),
-        language_python_binary(),
-        language_python_wheel(),
-        language_javascript(),
-        language_typescript(),
-        language_rust(),
-        language_go(),
-        language_c(),
-        language_cpp(),
-        language_swift(),
-        language_php(),
-        language_java(),
-        language_scala(),
-        language_kotlin(),
-        language_fsharp(),
-        language_f(),
-        language_csharp(),
-        language_custom(),
-    ]
+    registry_tomls!(
+        "python.toml",
+        "python-binary.toml",
+        "python-wheel.toml",
+        "javascript.toml",
+        "typescript.toml",
+        "rust.toml",
+        "go.toml",
+        "c.toml",
+        "cpp.toml",
+        "swift.toml",
+        "php.toml",
+        "java.toml",
+        "ruby.toml",
+        "lua.toml",
+        "scala.toml",
+        "kotlin.toml",
+        "fsharp.toml",
+        "f.toml",
+        "csharp.toml",
+        "custom.toml",
+        "wasm.toml",
+        "worker.toml"
+    )
 }
 
-fn language_python() -> LanguageDef {
-    LanguageDef {
-        key: "python".into(),
-        name: "Python".into(),
-        manager: Some("pip".into()),
-        install_command_template: Some("pip3 install --target {sandbox}/python {lib}".into()),
-        tool_check: Some("python3 -m pip --version".into()),
+/// Load a registry override from a directory of `*.toml` files (same schema).
+/// Files that fail to parse are errors; a missing directory is *not* an
+/// error — the caller falls back to [`environment_languages`]. This is what
+/// lets the registry be swapped without recompiling `rho`: drop replacement
+/// files in `ecosystems/` and they win over the embedded defaults key by key.
+pub fn load_registry_from_dir(dir: &Path) -> Result<Vec<LanguageDef>, String> {
+    if !dir.exists() {
+        return Ok(environment_languages());
     }
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read registry dir {}: {}", dir.display(), e))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("toml"))
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Ok(environment_languages());
+    }
+    let mut base = environment_languages();
+    for path in files {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        let def = parse_registry_toml(&text)
+            .map_err(|e| format!("{}: {}", path.display(), e))?;
+        if let Some(slot) = base.iter_mut().find(|l| l.key == def.key) {
+            *slot = def;
+        } else {
+            base.push(def);
+        }
+    }
+    Ok(base)
 }
 
-fn language_python_binary() -> LanguageDef {
-    LanguageDef {
-        key: "python-binary".into(),
-        name: "Python (binary wheel)".into(),
-        manager: Some("pip".into()),
-        install_command_template: Some(
-            "pip3 install --target {sandbox}/python --only-binary :all: {lib}".into(),
-        ),
-        tool_check: Some("python3 -m pip --version".into()),
+/// Resolve `key` against an explicit registry (built-in or loaded).
+/// Unknown keys keep the historical open-ended behavior: a user-defined
+/// custom slot with no toolchain, installable only via an explicit command.
+pub fn resolve_language_in(languages: &[LanguageDef], key: &str) -> Result<LanguageDef, String> {
+    if let Some(def) = LanguageDef::by_key_or_alias(languages, key) {
+        return Ok(def.clone());
     }
-}
-
-fn language_python_wheel() -> LanguageDef {
-    LanguageDef {
-        key: "python-wheel".into(),
-        name: "Python (wheel)".into(),
-        manager: Some("pip".into()),
-        install_command_template: Some(
-            "pip3 install --target {sandbox}/python --only-binary pygame {lib}".into(),
-        ),
-        tool_check: Some("python3 -m pip --version".into()),
-    }
-}
-
-fn language_javascript() -> LanguageDef {
-    LanguageDef {
-        key: "javascript".into(),
-        name: "JavaScript".into(),
-        manager: Some("npm".into()),
-        install_command_template: Some("npm install --prefix {sandbox}/javascript {lib}".into()),
-        tool_check: Some("npm --version".into()),
-    }
-}
-
-fn language_typescript() -> LanguageDef {
-    LanguageDef {
-        key: "typescript".into(),
-        name: "TypeScript".into(),
-        manager: Some("npm".into()),
-        install_command_template: Some(
-            "npm install --prefix {sandbox}/typescript --save-dev {lib}".into(),
-        ),
-        tool_check: Some("npm --version".into()),
-    }
-}
-
-fn language_rust() -> LanguageDef {
-    LanguageDef {
-        key: "rust".into(),
-        name: "Rust".into(),
-        manager: Some("cargo".into()),
-        install_command_template: Some("cargo add {lib}".into()),
-        tool_check: Some("cargo --version".into()),
-    }
-}
-
-fn language_go() -> LanguageDef {
-    LanguageDef {
-        key: "go".into(),
-        name: "Go".into(),
-        manager: Some("go".into()),
-        install_command_template: Some("go get {lib}".into()),
-        tool_check: Some("go version".into()),
-    }
-}
-
-fn language_c() -> LanguageDef {
-    LanguageDef {
-        key: "c".into(),
-        name: "C".into(),
-        manager: None,
-        // C/C++ have no package-manager form here; custom commands cover e.g.
-        // `steal{ lib @ c "git clone ..." }`.
-        install_command_template: None,
-        tool_check: Some("which cc || which clang".into()),
-    }
-}
-
-fn language_cpp() -> LanguageDef {
-    LanguageDef {
-        key: "cpp".into(),
-        name: "C++".into(),
-        manager: None,
-        install_command_template: None,
-        tool_check: Some("which g++ || which clang++".into()),
-    }
-}
-
-fn language_swift() -> LanguageDef {
-    LanguageDef {
-        key: "swift".into(),
-        name: "Swift".into(),
-        manager: Some("swift".into()),
-        install_command_template: None,
-        tool_check: Some("which swift".into()),
-    }
-}
-
-fn language_php() -> LanguageDef {
-    LanguageDef {
-        key: "php".into(),
-        name: "PHP".into(),
-        manager: Some("composer".into()),
-        install_command_template: None,
-        tool_check: Some("which composer".into()),
-    }
-}
-
-fn language_java() -> LanguageDef {
-    LanguageDef {
-        key: "java".into(),
-        name: "Java".into(),
-        manager: Some("jvm".into()),
-        install_command_template: None,
-        tool_check: Some("which javac".into()),
-    }
-}
-
-fn language_scala() -> LanguageDef {
-    LanguageDef {
-        key: "scala".into(),
-        name: "Scala".into(),
-        manager: Some("sbt".into()),
-        install_command_template: None,
-        tool_check: Some("which sbt".into()),
-    }
-}
-
-fn language_kotlin() -> LanguageDef {
-    LanguageDef {
-        key: "kotlin".into(),
-        name: "Kotlin".into(),
-        manager: Some("kotlin".into()),
-        install_command_template: None,
-        tool_check: Some("which kotlinc".into()),
-    }
-}
-
-fn language_fsharp() -> LanguageDef {
-    LanguageDef {
-        key: "fsharp".into(),
-        name: "F#".into(),
-        manager: Some("dotnet".into()),
-        install_command_template: None,
-        tool_check: Some("which dotnet".into()),
-    }
-}
-
-fn language_f() -> LanguageDef {
-    LanguageDef {
-        key: "f".into(),
-        name: "F".into(),
-        manager: None,
-        install_command_template: None,
-        tool_check: Some("which fsharp".into()),
-    }
-}
-
-fn language_csharp() -> LanguageDef {
-    LanguageDef {
-        key: "csharp".into(),
-        name: "C#".into(),
-        manager: Some("dotnet".into()),
-        install_command_template: None,
-        tool_check: Some("which dotnet".into()),
-    }
-}
-
-/// A catch-all language for anything not in the built-in list. It has no
-/// built-in install template, so any dependency on it must supply a custom
-/// command via `steal{ lib @ custom "cmd" }`.
-fn language_custom() -> LanguageDef {
-    LanguageDef {
-        key: "custom".into(),
-        name: "Custom".into(),
-        manager: None,
-        install_command_template: None,
-        tool_check: None,
-    }
-}
-
-pub fn resolve_language(key: &str) -> Result<LanguageDef, String> {
-    // The @lang model is open-ended. Any non-empty language key is allowed as
-    // long as it does not conflict with an existing built-in key that has a
-    // distinct install/runtime meaning. User-defined custom flags share the same
-    // kind as built-in flags; the only restriction is the conflict rule.
-    let languages = environment_languages();
-    if LanguageDef::by_key(&languages, key).is_some() {
-        return Ok(LanguageDef::by_key(&languages, key).unwrap().clone());
-    }
-    // An unrecognized key is treated as a user-defined custom language flag.
-    // It is allowed as long as it does not collide with a reserved built-in key.
     if key.is_empty() {
         return Err("language name must not be empty".to_string());
     }
@@ -274,16 +272,29 @@ pub fn resolve_language(key: &str) -> Result<LanguageDef, String> {
     if key.contains('"') {
         return Err("language name must not contain double quotes".to_string());
     }
-    // Treat unknown keys as customizable ecosystem slots. They get the same
-    // general shape as the catch-all 'custom' slot, but their key is preserved
-    // so the standard can route installs and calls by that exact @lang value.
     Ok(LanguageDef {
         key: key.to_string(),
         name: key.to_string(),
+        aliases: Vec::new(),
         manager: None,
         install_command_template: None,
         tool_check: None,
+        backend: None,
+        import_t: None,
+        shim: None,
+        shim_src: None,
+        shim_cxxflags: None,
+        shim_ldflags: None,
     })
+}
+
+pub fn resolve_language(key: &str) -> Result<LanguageDef, String> {
+    // The @lang model is open-ended. Any non-empty language key is allowed as
+    // long as it does not conflict with an existing built-in key that has a
+    // distinct install/runtime meaning. User-defined custom flags share the same
+    // kind as built-in flags; the only restriction is the conflict rule.
+    let languages = environment_languages();
+    resolve_language_in(&languages, key)
 }
 
 /// An entry recorded in `rho.list` for one dependency.

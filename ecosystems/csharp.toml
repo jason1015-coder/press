@@ -1,0 +1,4 @@
+key = "csharp"
+name = "C#"
+manager = "dotnet"
+tool = "which dotnet"

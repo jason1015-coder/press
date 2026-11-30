@@ -1,0 +1,12 @@
+key = "lua"
+name = "Lua"
+aliases = ["lua5", "lua54"]
+manager = "luarocks"
+install = "luarocks --tree {sandbox}/lua install {lib}"
+tool = "lua -v"
+backend = "engine"
+import_t = "require('{lib}')"
+shim = "libpress_shim_lua.so"
+shim_src = "shims/lua/press_shim_lua.cpp"
+shim_cxxflags = "-std=c++17 -O2 -fPIC -fvisibility=hidden ${LUA_CFLAGS}"
+shim_ldflags = "${LUA_LDFLAGS} -lstdc++"

@@ -6,6 +6,7 @@ pub enum Value {
     String(String),
     Boolean(bool),
     Null,
+    Array(std::rc::Rc<std::cell::RefCell<Vec<Value>>>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +94,16 @@ pub enum Expr {
         library: String,
         language: String,
         command: Option<String>,
+        /// Optional local rename: `steal( numpy @ python as np )`.
+        /// The alias participates in name resolution like a press-scope name.
+        alias: Option<String>,
+    },
+    /// `use( lib @ lang )` — pull a stolen library's members into scope
+    /// without a full-module bind. Members resolve like steal heads but rank
+    /// below them; ambiguity is still a compile error.
+    Use {
+        library: String,
+        language: String,
     },
     Loop {
         condition: Box<Expr>,
@@ -176,15 +187,22 @@ pub fn expr_to_string(expr: &Expr) -> String {
             library,
             language,
             command,
+            alias,
         } => {
-            if let Some(cmd) = command {
+            let base = if let Some(a) = alias {
+                format!("steal({}@{} as {})", library, language, a)
+            } else if let Some(cmd) = command {
                 format!(
                     "steal({}@{} \"{}\") (install-only)",
                     library, language, cmd
                 )
             } else {
                 format!("steal({}@{}) (install-only)", library, language)
-            }
+            };
+            base
+        }
+        Expr::Use { library, language } => {
+            format!("use({}@{})", library, language)
         }
         Expr::Loop { condition, body } => format!(
             "loop ({}) ({})",

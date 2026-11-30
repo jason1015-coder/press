@@ -1,0 +1,5 @@
+key = "rust"
+name = "Rust"
+manager = "cargo"
+install = "cargo add {lib}"
+tool = "cargo --version"

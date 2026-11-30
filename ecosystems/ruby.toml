@@ -1,0 +1,12 @@
+key = "ruby"
+name = "Ruby"
+aliases = ["rb", "ruby3", "mri"]
+manager = "gem"
+install = "gem install --install-dir {sandbox}/ruby --no-document {lib}"
+tool = "ruby --version"
+backend = "engine"
+import_t = "require '{lib}'"
+shim = "libpress_shim_ruby.so"
+shim_src = "shims/ruby/press_shim_ruby.cpp"
+shim_cxxflags = "-std=c++17 -O2 -fPIC -fvisibility=hidden ${RUBY_CFLAGS}"
+shim_ldflags = "${RUBY_LDFLAGS} -lstdc++"

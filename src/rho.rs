@@ -1,7 +1,7 @@
-mod ecosystem;
-
-use ecosystem::{LanguageDef, RhoEntry, RhoList};
+use press::ecosystem::{LanguageDef, RhoEntry, RhoList};
+use press::rho_scan::collect_steals_from_text;
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,7 +15,7 @@ fn main() {
     match args[1].as_str() {
         "help" => cmd_help(),
         "build" => cmd_build(),
-
+        "index" => cmd_index(),
         "sandbox" => cmd_sandbox(&args[2..]),
         "get" => cmd_get(&args[2..]),
         _ => {
@@ -34,6 +34,7 @@ fn print_usage() {
     println!(
         "  rho build           Generate rho.list, install deps into pressCACHE sandbox, LLVM-build"
     );
+    println!("  rho index           Write pressINDEX/<lang>/<lib>.json member lists");
     println!("  rho sandbox <lang>  Print the sandbox path for a language");
     println!("  rho get <lib>@<lang>[ \"custom cmd\"]  Record a dependency (deprecated in favor of rho build)");
 }
@@ -54,7 +55,7 @@ fn scan_pressl_files(root: &Path) -> Result<Vec<RhoEntry>, String> {
     for path in &press_files {
         let text = fs::read_to_string(path)
             .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-        let file_entries = extract_steal_entries(&text)?;
+        let file_entries = collect_steals_from_text(&text)?;
         entries.extend(file_entries);
     }
     Ok(entries)
@@ -81,100 +82,6 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// Very small extraction of `steal( ... )` forms from text.
-/// Only the inline form `steal( lib @ lang ["cmd"] )` is accepted.
-/// A `@ language` after the closing paren is rejected.
-fn extract_steal_entries(text: &str) -> Result<Vec<RhoEntry>, String> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("steal(") {
-        let after = &rest[start + 5..];
-        if !after.starts_with("(") {
-            rest = &rest[start + 5..];
-            continue;
-        }
-        let inner = &after[1..];
-        let paren_end = match inner.find(')') {
-            Some(i) => i,
-            None => {
-                rest = &rest[start + 5..];
-                continue;
-            }
-        };
-        let paren_content = inner[..paren_end].trim();
-        let after_paren_text = inner[paren_end + 1..]
-            .split('\n')
-            .next()
-            .unwrap_or("")
-            .trim();
-        if !after_paren_text.is_empty() {
-            return Err(
-                "Expected `)` to end steal() — extra text after parens is not allowed; `@ language` must be inside the parens, e.g. steal( lib @ python )".to_string(),
-            );
-        }
-        let entry = parse_steal_inner(paren_content)?;
-        out.push(entry);
-        rest = &after[paren_end + 1..];
-    }
-    Ok(out)
-}
-
-/// Parse the interior of a `steal()` that uses the inline form:
-/// `steal( lib @ lang ["cmd"] )`.
-fn parse_steal_inner(inside: &str) -> Result<RhoEntry, String> {
-    let at = inside.find('@');
-    let (lib, after_at) = match at {
-        Some(idx) => (inside[..idx].trim().to_string(), Some(&inside[idx + 1..])),
-        None => (inside.trim().to_string(), None),
-    };
-    let (lang, command) = match after_at {
-        Some(after_at) if !after_at.is_empty() => {
-            let (l, c) = parse_lang_and_command(after_at)?;
-            (l, c)
-        }
-        _ => {
-            return Err("steal() missing `@ language` — e.g. steal( lib @ python )".to_string());
-        }
-    };
-    if lib.is_empty() || lang.is_empty() {
-        return Err("steal() missing library or language".to_string());
-    }
-    Ok(RhoEntry {
-        language: lang,
-        library: lib,
-        command,
-    })
-}
-
-fn parse_lang_and_command(rest: &str) -> Result<(String, Option<String>), String> {
-    let rest = rest.trim();
-    if rest.is_empty() {
-        return Err("steal() missing language".to_string());
-    }
-    let lang_end = rest
-        .find(|c: char| c.is_whitespace() || c == '"')
-        .unwrap_or(rest.len());
-    let lang = rest[..lang_end].trim().to_string();
-    if lang.is_empty() {
-        return Err("steal() missing language".to_string());
-    }
-    let after_lang = rest[lang_end..].trim_start();
-    let command = if let Some(first) = after_lang.chars().next() {
-        if first == '"' {
-            let close = after_lang[1..]
-                .find('"')
-                .ok_or("unclosed quote in steal()")?
-                + 1;
-            Some(after_lang[1..close].to_string())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    Ok((lang, command))
 }
 
 fn write_rho_list(root: &Path, entries: &[RhoEntry]) -> Result<RhoList, String> {
@@ -225,7 +132,8 @@ fn run_build() -> Result<(), String> {
             .try_for_each(|(lang, vec)| install_language_sandbox(&root, lang, vec))?;
     }
 
-    let out = build_with_llvm(&root)?;
+    let shims = collect_shims(&list)?;
+    let out = build_with_llvm(&root, &shims)?;
     println!("Build successful: {}", out.display());
     Ok(())
 }
@@ -234,7 +142,7 @@ fn run_build() -> Result<(), String> {
 /// available and customizable language flags up front.
 
 fn install_language_sandbox(root: &Path, lang: &str, entries: &[RhoEntry]) -> Result<(), String> {
-    let def = match ecosystem::resolve_language(lang) {
+    let def = match press::ecosystem::resolve_language(lang) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("Warning: skipping unknown language '{}': {}", lang, e);
@@ -316,7 +224,347 @@ fn install_entry(sandbox: &Path, def: &LanguageDef, entry: &RhoEntry) -> Result<
     Ok(())
 }
 
-fn build_with_llvm(root: &Path) -> Result<PathBuf, String> {
+/// Shims needed by the languages present in `rho.list`, deduplicated by
+/// exported getter symbol. Aliases (`js`, `node`) map to the same shim.
+fn collect_shims(list: &RhoList) -> Result<Vec<(String, LanguageDef)>, String> {
+    let mut seen = HashSet::new();
+    let mut shims = Vec::new();
+    for lang in list.languages.keys() {
+        let def = press::ecosystem::resolve_language(lang)?;
+        let Some(file) = def.shim.as_deref() else {
+            continue;
+        };
+        let Some(getter) = press::abi::shim_symbol_for(file) else {
+            continue;
+        };
+        if def.shim_src.is_none() {
+            eprintln!(
+                "Warning: language '{}' declares shim {} but no shim_src; its foreign calls will report an error",
+                def.key, getter
+            );
+            continue;
+        }
+        if seen.insert(getter.clone()) {
+            shims.push((getter, def));
+        }
+    }
+    Ok(shims)
+}
+
+/// Registry paths are relative to the press checkout, not to the project
+/// being built. Walk up from the executable and the cwd to find them.
+fn locate_shim_source(root: &Path, relative: &str) -> Option<PathBuf> {
+    let rel = Path::new(relative);
+    let mut bases = vec![root.to_path_buf()];
+    if let Ok(cwd) = std::env::current_dir() {
+        bases.extend(cwd.ancestors().take(5).map(Path::to_path_buf));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        bases.extend(exe.ancestors().take(5).map(Path::to_path_buf));
+    }
+    bases
+        .into_iter()
+        .map(|base| base.join(rel))
+        .find(|path| path.is_file())
+}
+
+/// A JDK that can embed a JVM: JNI headers plus the `libjvm` server library.
+fn valid_java_home(path: &Path) -> bool {
+    path.join("include/jni.h").is_file() && path.join("lib/server/libjvm.so").is_file()
+}
+
+/// Find a usable JDK when `JAVA_HOME` is not exported. Distro JDKs live under
+/// `/usr/lib/jvm`; IDE-bundled runtimes (used in CI here) live under `/opt`.
+fn detect_java_home() -> Option<PathBuf> {
+    if let Ok(out) = Command::new("sh")
+        .arg("-c")
+        .arg("command -v javac")
+        .output()
+    {
+        let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if path.is_file() {
+            if let Ok(canonical) = fs::canonicalize(path) {
+                if let Some(home) = canonical.parent().and_then(Path::parent) {
+                    if valid_java_home(home) {
+                        return Some(home.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for dir in [Path::new("/usr/lib/jvm"), Path::new("/opt")] {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    candidates.push(path.clone());
+                    candidates.push(path.join("jbr"));
+                }
+            }
+        }
+    }
+    // Prefer the newest-looking path when several runtimes are installed.
+    candidates.sort();
+    candidates.reverse();
+    candidates.into_iter().find(|p| valid_java_home(p))
+}
+
+/// Directories where a distro installs runtime shared objects.
+const LIB_DIRS: [&str; 5] = [
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+    "/usr/lib64",
+    "/usr/lib",
+    "/usr/local/lib",
+];
+
+/// Find a linkable shared object starting with `prefix` (`libruby`,
+/// `liblua5.4`). An unversioned `.so` dev symlink is preferred; otherwise the
+/// newest versioned file is passed to the linker directly, so a missing `-dev`
+/// symlink is not fatal.
+fn find_shared_library(prefix: &str) -> Option<PathBuf> {
+    let mut names: Vec<PathBuf> = Vec::new();
+    for dir in LIB_DIRS {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(prefix) && name.contains(".so") && path.is_file() {
+                names.push(path);
+            }
+        }
+    }
+    names.sort();
+    names
+        .iter()
+        .find(|p| p.to_string_lossy().ends_with(".so"))
+        .cloned()
+        .or_else(|| names.pop())
+}
+
+/// Ruby development files: the versioned header directory plus the shared
+/// library. Returns `(cflags, ldflags)`.
+fn detect_ruby_flags() -> Option<(String, String)> {
+    let mut headers: Vec<PathBuf> = Vec::new();
+    for root in ["/usr/include", "/usr/local/include"] {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() && name.starts_with("ruby-") && path.join("ruby.h").is_file() {
+                headers.push(path);
+            }
+        }
+    }
+    headers.sort();
+    let header = headers.pop()?;
+    let mut cflags = format!("-I{}", header.display());
+    // Debian and friends keep the arch-specific `ruby/config.h` one level down.
+    if let Ok(entries) = fs::read_dir(&header) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join("ruby/config.h").is_file() {
+                cflags.push_str(&format!(" -I{}", path.display()));
+            }
+        }
+    }
+    let lib = find_shared_library("libruby")?;
+    Some((cflags, lib.display().to_string()))
+}
+
+/// Lua development files: the newest installed `lua5.x` header directory and
+/// the matching library. Returns `(cflags, ldflags)`.
+fn detect_lua_flags() -> Option<(String, String)> {
+    let mut headers: Vec<(String, PathBuf)> = Vec::new();
+    for root in ["/usr/include", "/usr/local/include"] {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() && name.starts_with("lua5.") && path.join("lua.h").is_file() {
+                headers.push((name, path));
+            }
+        }
+    }
+    headers.sort();
+    let (name, header) = headers.pop()?;
+    let lib = find_shared_library(&format!("lib{}", name))?;
+    Some((format!("-I{}", header.display()), lib.display().to_string()))
+}
+
+/// Wasmtime development files: the `wasmtime.h` header and `libwasmtime`
+/// shared library. Returns `(cflags, ldflags)`.
+fn detect_wasm_flags() -> Option<(String, String)> {
+    let mut header: Option<PathBuf> = None;
+    for root in ["/usr/include", "/usr/local/include"] {
+        let path = Path::new(root).join("wasmtime.h");
+        if path.is_file() {
+            header = Some(path);
+            break;
+        }
+        let dir = Path::new(root).join("wasmtime");
+        if dir.is_dir() && dir.join("wasmtime.h").is_file() {
+            header = Some(dir);
+            break;
+        }
+    }
+    let header = header?;
+    let lib = find_shared_library("libwasmtime")?;
+    let cflags = if header.file_name().as_deref() == Some(std::ffi::OsStr::new("wasmtime.h")) {
+        format!("-I{}", header.parent().unwrap().display())
+    } else {
+        format!("-I{}", header.display())
+    };
+    Some((cflags, lib.display().to_string()))
+}
+
+/// Expand `$VAR` / `${VAR}` in shim compiler and linker flags. This lets one
+/// registry entry work with any JDK / Ruby / Lua location; a shim with no
+/// development files is a build error, not a runtime discovery.
+fn expand_env_vars(text: &str) -> Result<String, String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '$' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if i + 1 < chars.len() && chars[i + 1] == '{' {
+            let rest: String = chars[i + 2..].iter().collect();
+            let end = rest
+                .find('}')
+                .ok_or_else(|| "unterminated ${VAR} in shim flags".to_string())?;
+            let name = &rest[..end];
+            out.push_str(&lookup_shim_var(name)?);
+            i += 2 + end + 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut end = start;
+        while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+            end += 1;
+        }
+        if end == start {
+            out.push('$');
+            i += 1;
+        } else {
+            let name: String = chars[start..end].iter().collect();
+            out.push_str(&lookup_shim_var(&name)?);
+            i = end;
+        }
+    }
+    Ok(out)
+}
+
+fn lookup_shim_var(name: &str) -> Result<String, String> {
+    if let Ok(value) = std::env::var(name) {
+        return Ok(value);
+    }
+    match name {
+        "JAVA_HOME" => {
+            if let Some(home) = detect_java_home() {
+                return Ok(home.display().to_string());
+            }
+            Err(format!(
+                "shim flags reference ${} but it is not set and no usable JDK was found",
+                name
+            ))
+        }
+        "RUBY_CFLAGS" | "RUBY_LDFLAGS" => {
+            let (cflags, ldflags) = detect_ruby_flags().ok_or_else(|| {
+                format!(
+                    "shim flags reference ${} but no Ruby development files were found \
+                     (install ruby-dev / ruby-devel)",
+                    name
+                )
+            })?;
+            Ok(if name == "RUBY_CFLAGS" { cflags } else { ldflags })
+        }
+        "LUA_CFLAGS" | "LUA_LDFLAGS" => {
+            let (cflags, ldflags) = detect_lua_flags().ok_or_else(|| {
+                format!(
+                    "shim flags reference ${} but no Lua development files were found \
+                     (install liblua5.4-dev / lua-devel)",
+                    name
+                )
+            })?;
+            Ok(if name == "LUA_CFLAGS" { cflags } else { ldflags })
+        }
+        "WASMTIME_CFLAGS" | "WASMTIME_LDFLAGS" => {
+            let (cflags, ldflags) = detect_wasm_flags().ok_or_else(|| {
+                format!(
+                    "shim flags reference ${} but no Wasmtime development files were found \
+                     (install libwasmtime-dev / wasmtime)",
+                    name
+                )
+            })?;
+            Ok(if name == "WASMTIME_CFLAGS" { cflags } else { ldflags })
+        }
+        _ => Err(format!("shim flags reference ${} but it is not set", name)),
+    }
+}
+
+/// Compile one shim to a localized object file. Only its getter stays global;
+/// everything else is hidden and localized so two shims cannot collide.
+fn build_shim(root: &Path, getter: &str, def: &LanguageDef) -> Result<PathBuf, String> {
+    let relative = def.shim_src.as_deref().ok_or_else(|| {
+        format!("language '{}' declares shim {} but no shim_src", def.key, getter)
+    })?;
+    let source = locate_shim_source(root, relative).ok_or_else(|| {
+        format!(
+            "shim source {} not found (looked near {} and the press checkout)",
+            relative,
+            root.display()
+        )
+    })?;
+    let out_dir = RhoList::sandbox_dir(root).join("shims");
+    fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create {}: {}", out_dir.display(), e))?;
+    let object = out_dir.join(format!("{}.o", getter));
+
+    let cxx = def
+        .shim_cxxflags
+        .as_deref()
+        .unwrap_or("-std=c++17 -O2 -fPIC -fvisibility=hidden");
+    let cxx = expand_env_vars(cxx)?;
+    let mut cmd = Command::new("g++");
+    cmd.args(cxx.split_whitespace())
+        .arg("-c")
+        .arg(&source)
+        .arg("-o")
+        .arg(&object);
+    let status = cmd
+        .status()
+        .map_err(|e| format!("g++ invocation failed for {}: {}", getter, e))?;
+    if !status.success() {
+        return Err(format!("shim {} failed to compile", getter));
+    }
+
+    // Localize hidden symbols when the binutils tool is present; the getter
+    // keeps default visibility so the weak reference in the IR resolves.
+    if let Ok(status) = Command::new("objcopy")
+        .arg("--localize-hidden")
+        .arg(&object)
+        .status()
+    {
+        if !status.success() {
+            return Err(format!("objcopy --localize-hidden failed for {}", getter));
+        }
+    }
+    println!("  built shim {} -> {}", getter, object.display());
+    Ok(object)
+}
+
+fn build_with_llvm(root: &Path, shims: &[(String, LanguageDef)]) -> Result<PathBuf, String> {
     // Find a single entry point: pressSRC/main.pressl, otherwise main.pressl.
     let candidates = [root.join("pressSRC/main.pressl"), root.join("main.pressl")];
     let entry = candidates.iter().find(|p| p.exists()).ok_or_else(|| {
@@ -337,38 +585,50 @@ fn build_with_llvm(root: &Path) -> Result<PathBuf, String> {
         .print_to_file(&ll)
         .map_err(|e| format!("failed to write press.ll: {}", e))?;
 
-    let s = root.join("press.s");
+    let o = root.join("press.o");
     let out = root.join("press");
 
     // `llc` defaults to the static relocation model, while gcc/clang on both
     // Linux and macOS produce PIE executables by default; linking the two
     // fails with "relocation R_X86_64_32 ... can not be used when making a PIE
-    // object". Emit position independent code so the assembly links either way.
+    // object". Emit position independent code so the object links either way.
+    // `-filetype=obj` produces a native object file directly, skipping the
+    // intermediate assembly step (Part 10 build graph).
     let llc = Command::new("llc")
         .args([
             "-O2",
             "-relocation-model=static",
+            "-filetype=obj",
             ll.to_str().unwrap(),
             "-o",
-            s.to_str().unwrap(),
+            o.to_str().unwrap(),
         ])
         .status()
         .map_err(|e| format!("llc invocation failed (is llc on PATH?): {}", e))?;
 
     if !llc.success() {
-        return Err("LLVM IR -> assembly failed (llc not found)".to_string());
+        return Err("LLVM IR -> object failed (llc not found)".to_string());
+    }
+
+    let mut objects = Vec::new();
+    objects.push(o.clone());
+    let mut ldflags = Vec::new();
+    for (getter, def) in shims {
+        objects.push(build_shim(root, getter, def)?);
+        if let Some(flags) = &def.shim_ldflags {
+            ldflags.extend(expand_env_vars(flags)?.split_whitespace().map(str::to_string));
+        }
     }
 
     // Some distros build gcc with PIE enabled by default; `-no-pie` keeps the
     // link working on both PIE-default and non-PIE-default toolchains.
     let gcc = Command::new("gcc")
-        .args([
-            s.to_str().unwrap(),
-            "-o",
-            out.to_str().unwrap(),
-            "-O2",
-            "-no-pie",
-        ])
+        .args(&objects)
+        .arg("-o")
+        .arg(out.to_str().unwrap())
+        .args(["-O2", "-no-pie"])
+        .args(&ldflags)
+        .args(&ldflags)
         .status()
         .map_err(|e| format!("linker invocation failed (is gcc/cc on PATH?): {}", e))?;
 
@@ -377,6 +637,49 @@ fn build_with_llvm(root: &Path) -> Result<PathBuf, String> {
     }
 
     Ok(out)
+}
+
+fn cmd_index() {
+    if let Err(e) = run_index() {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
+}
+
+/// Write `pressINDEX/<lang>/<lib>.json` for every steal/use in the project.
+/// Member lists come from each language's `index` template when one exists
+/// (Part 8 registry); otherwise the file records the binding with an empty
+/// member list so the resolver treats that library's members as unknown
+/// rather than empty.
+fn run_index() -> Result<(), String> {
+    let root = project_root();
+    let entries = scan_pressl_files(&root)?;
+    let dir = root.join("pressINDEX");
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create pressINDEX/: {}", e))?;
+    let mut seen = std::collections::BTreeSet::new();
+    for e in &entries {
+        if !seen.insert((e.language.clone(), e.library.clone())) {
+            continue;
+        }
+        let lang_dir = dir.join(&e.language);
+        fs::create_dir_all(&lang_dir)
+            .map_err(|e| format!("failed to create {}: {}", lang_dir.display(), e))?;
+        let path = lang_dir.join(format!("{}.json", e.library));
+        // Never overwrite hand-curated member lists.
+        if path.exists() {
+            continue;
+        }
+        let doc = serde_json::json!({
+            "library": e.library,
+            "language": e.language,
+            "members": [],
+        });
+        let text = serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("failed to serialize index: {}", e))?;
+        fs::write(&path, text).map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
+        println!("indexed {}@{}", e.library, e.language);
+    }
+    Ok(())
 }
 
 fn cmd_sandbox(args: &[String]) {
@@ -409,7 +712,7 @@ fn run_get(args: &[String]) -> Result<(), String> {
     let library = parts[0];
     let language = parts[1].to_lowercase();
 
-    let _def = ecosystem::resolve_language(&language)?;
+    let _def = press::ecosystem::resolve_language(&language)?;
 
     // Map the old "press" keyword to a no-op acknowledgment.
     if language == "press" {

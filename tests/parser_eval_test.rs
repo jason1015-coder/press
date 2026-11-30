@@ -14,6 +14,7 @@ fn interp_from_env(env: Environment) -> Interp {
     Interp {
         env,
         foreign: press::ForeignRegistry::default(),
+        scope: press::resolve::Scope::default(),
         import_stack: Vec::new(),
         return_value: None,
     }
@@ -501,6 +502,7 @@ fn test_eval_steal_registers_library() {
         library: "std".to_string(),
         language: "js".to_string(),
         command: None,
+        alias: None,
     };
     // `steal()` is install-only; the interpreter does not integrate installed
     // libraries.
@@ -528,6 +530,7 @@ fn test_steal_then_foreign_call() {
         library: "random".to_string(),
         language: "py".to_string(),
         command: None,
+        alias: None,
     };
     interp.eval(&install).unwrap();
 
@@ -548,6 +551,7 @@ fn test_foreign_call_rejects_language_mismatch() {
         library: "random".to_string(),
         language: "py".to_string(),
         command: None,
+        alias: None,
     };
     interp.eval(&install).unwrap();
 

@@ -1,0 +1,12 @@
+key = "javascript"
+name = "JavaScript"
+aliases = ["js", "node", "nodejs"]
+manager = "npm"
+install = "npm install --prefix {sandbox}/javascript {lib}"
+tool = "npm --version"
+backend = "engine"
+import_t = "require('{lib}')"
+shim = "libpress_shim_node.so"
+shim_src = "shims/node/press_shim_node.cpp"
+shim_cxxflags = "-std=c++17 -O2 -fPIC -fvisibility=hidden -I/usr/include/node"
+shim_ldflags = "-lnode -lstdc++ -ldl -lpthread"

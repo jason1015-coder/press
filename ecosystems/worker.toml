@@ -1,0 +1,8 @@
+key = "worker"
+name = "Persistent Worker"
+aliases = ["any", "fallback"]
+backend = "process"
+shim = "libpress_shim_worker.so"
+shim_src = "shims/worker/press_shim_worker.cpp"
+shim_cxxflags = "-std=c++17 -O2 -fPIC -fvisibility=hidden"
+shim_ldflags = "-lstdc++"

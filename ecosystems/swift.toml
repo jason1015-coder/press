@@ -1,0 +1,4 @@
+key = "swift"
+name = "Swift"
+manager = "swift"
+tool = "which swift"
