@@ -1,5 +1,6 @@
 use crate::expr::{BinOp, Expr, Value};
 use crate::parser::Environment;
+use crate::value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -71,8 +72,17 @@ impl Interp {
                 .cloned()
                 .ok_or_else(|| format!("Unknown: {}", n)),
             Expr::FunctionCall(n, args) => {
-                if matches!(n.as_str(), "arr" | "len" | "get" | "set") {
+                if matches!(n.as_str(), "spawn" | "join") {
+                    return self.eval_thread_builtin(n, args);
+                }
+                if matches!(n.as_str(), "arr" | "len" | "get" | "set" | "free") {
                     return self.eval_array_builtin(n, args);
+                }
+                if matches!(
+                    n.as_str(),
+                    "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" | "hash"
+                ) {
+                    return self.eval_int_builtin(n, args);
                 }
                 if let Some(f) = self.env.functions.get(n) {
                     if args.len() != f.params.len() {
@@ -114,6 +124,22 @@ impl Interp {
                     Ok(Value::Null)
                 }
             }
+            Expr::Try { body, handler } => match self.eval(body) {
+                Ok(v) => Ok(v),
+                Err(msg) => {
+                    let prev = self.env.variables.insert("err".to_string(), Value::String(msg));
+                    let result = self.eval(handler);
+                    match prev {
+                        Some(v) => {
+                            self.env.variables.insert("err".to_string(), v);
+                        }
+                        None => {
+                            self.env.variables.remove("err");
+                        }
+                    }
+                    result
+                }
+            },
             Expr::Steal { .. } => Ok(Value::Null),
             Expr::Use { .. } => Ok(Value::Null),
             Expr::ForeignCall {
@@ -306,6 +332,15 @@ impl Interp {
                     _ => Err("get() expects an array".to_string()),
                 }
             }
+            "free" => {
+                if args.len() != 1 {
+                    return Err(format!("free() takes 1 arg, got {}", args.len()));
+                }
+                if let Value::Array(a) = self.eval(&args[0])? {
+                    a.borrow_mut().clear();
+                }
+                Ok(Value::Null)
+            }
             "set" => {
                 if args.len() != 3 {
                     return Err(format!("set() takes 3 args, got {}", args.len()));
@@ -329,6 +364,86 @@ impl Interp {
         }
     }
 
+    /// The interpreter has no scheduler, so `spawn` runs the target inline
+    /// and `join` is a no-op. Ordering and results match a joined thread for
+    /// deterministic programs; only actual overlap is missing.
+    fn eval_thread_builtin(&mut self, name: &str, args: &[Expr]) -> Result<Value, String> {
+        match name {
+            "spawn" => {
+                if args.len() != 2 {
+                    return Err(format!("spawn() takes 2 args, got {}", args.len()));
+                }
+                let fname = match &args[0] {
+                    Expr::Variable(n) => n.clone(),
+                    _ => {
+                        return Err(
+                            "spawn() expects a press function name as its first argument".into()
+                        )
+                    }
+                };
+                let f = self
+                    .env
+                    .functions
+                    .get(&fname)
+                    .cloned()
+                    .ok_or_else(|| format!("spawn(): unknown function `{}`", fname))?;
+                if f.params.len() != 1 {
+                    return Err("spawn(): target must take exactly one argument".into());
+                }
+                let v = self.eval(&args[1])?;
+                let mut fi = Interp::new();
+                fi.import_stack = self.import_stack.clone();
+                fi.env.variables.insert(f.params[0].clone(), v);
+                fi.eval_box(&f.body)?;
+                Ok(Value::Null)
+            }
+            "join" => {
+                if args.len() != 1 {
+                    return Err(format!("join() takes 1 arg, got {}", args.len()));
+                }
+                self.eval(&args[0])?;
+                Ok(Value::Null)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn eval_int_builtin(&mut self, name: &str, args: &[Expr]) -> Result<Value, String> {
+        let arity = match name {
+            "bnot" | "hash" => 1,
+            _ => 2,
+        };
+        if args.len() != arity {
+            return Err(format!(
+                "{}() takes {} arg(s), got {}",
+                name,
+                arity,
+                args.len()
+            ));
+        }
+        if name == "hash" {
+            let v = self.eval(&args[0])?;
+            return Ok(Value::Number(hash_value(&v)));
+        }
+        let a = to_f64(&self.eval(&args[0])?) as i64;
+        let result = match name {
+            "bnot" => !a,
+            "band" | "bor" | "bxor" | "shl" | "shr" => {
+                let b = to_f64(&self.eval(&args[1])?) as i64;
+                match name {
+                    "band" => a & b,
+                    "bor" => a | b,
+                    "bxor" => a ^ b,
+                    "shl" => a.wrapping_shl((b & 63) as u32),
+                    "shr" => a >> (b & 63),
+                    _ => unreachable!(),
+                }
+            }
+            _ => unreachable!(),
+        };
+        Ok(Value::Number(result as f64))
+    }
+
     pub fn is_truthy(v: &Value) -> bool {
         match v {
             Value::Null => false,
@@ -338,6 +453,39 @@ impl Interp {
             Value::Array(a) => !a.borrow().is_empty(),
         }
     }
+}
+
+/// FNV-1a over a 64-bit value, same shape as the codegen `press_hash`.
+fn hash_u64(mut h: u64, bits: u64) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01B3;
+    for i in 0..8 {
+        h ^= (bits >> (i * 8)) & 0xFF;
+        h = h.wrapping_mul(PRIME);
+    }
+    h
+}
+
+fn hash_value(v: &Value) -> f64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const MASK53: u64 = 0x001F_FFFF_FFFF_FFFF;
+    let h = match v {
+        Value::String(s) => s
+            .as_bytes()
+            .iter()
+            .fold(OFFSET, |h, b| (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01B3)),
+        Value::Number(n) => hash_u64(OFFSET, n.to_bits()),
+        Value::Boolean(b) => hash_u64(
+            OFFSET,
+            if *b {
+                value::encode(value::TAG_BOOL_TRUE, 0)
+            } else {
+                value::encode(value::TAG_BOOL_FALSE, 0)
+            },
+        ),
+        Value::Null => hash_u64(OFFSET, value::encode(value::TAG_NULL, 0)),
+        Value::Array(a) => hash_u64(OFFSET, a.borrow().len() as u64),
+    };
+    (h & MASK53) as f64
 }
 
 fn to_f64(v: &Value) -> f64 {

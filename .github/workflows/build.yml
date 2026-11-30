@@ -17,6 +17,17 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      # inkwell/llvm-sys pin the LLVM 21 API; llvm-sys reads
+      # LLVM_SYS_211_PREFIX from the job environment during `cargo build`.
+      - name: Install LLVM 21
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21
+          sudo apt-get install -y llvm-21-dev libpolly-21-dev zlib1g-dev libffi-dev libxml2-dev
+          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+
       - name: Cache cargo build
         uses: actions/cache@v4
         with:

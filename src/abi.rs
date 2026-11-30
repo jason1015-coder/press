@@ -162,6 +162,17 @@ mod tests {
     }
 
     #[test]
+    fn python_declares_a_shim_getter() {
+        let specs = shim_specs();
+        assert!(specs
+            .iter()
+            .any(|s| s.language == "python" && s.getter == "press_shim_python"));
+        assert!(specs
+            .iter()
+            .any(|s| s.language == "py" && s.getter == "press_shim_python"));
+    }
+
+    #[test]
     fn ruby_and_lua_declare_shim_getters() {
         let specs = shim_specs();
         assert!(specs

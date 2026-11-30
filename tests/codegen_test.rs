@@ -75,6 +75,7 @@ fn run_compiled(source: &str) -> String {
             out.to_str().unwrap(),
             "-O2",
             "-no-pie",
+            "-pthread",
         ])
         .status()
         .expect("gcc failed");
@@ -239,6 +240,89 @@ fn arc_update_rebind_releases_old() {
     assert_eq!(
         run_compiled("update x = 1\nupdate x = 2\nx\n"),
         "Number(2)\n"
+    );
+}
+
+#[test]
+fn update_is_carried_across_loop_iterations() {
+    // The loop condition must read the value the body wrote last iteration.
+    assert_eq!(
+        run_compiled("update i = 0\nloop (i < 5) ( update i = i + 1 )\ni\n"),
+        "Number(5)\n"
+    );
+}
+
+#[test]
+fn update_survives_branches() {
+    assert_eq!(
+        run_compiled("update x = 0\nif (1) ( update x = 5 ) else ( update x = 9 )\nx\n"),
+        "Number(5)\n"
+    );
+    // A write in one arm must be visible to the loop header after the merge.
+    assert_eq!(
+        run_compiled(
+            "update i = 0\nloop (i < 5) ( if (1) ( update i = i + 1 ) else ( i ) )\ni\n"
+        ),
+        "Number(5)\n"
+    );
+}
+
+#[test]
+fn spawn_and_join_share_state_through_an_array() {
+    let src = "def work(a) ( set(a, 0, 42) )\n\
+               update a = arr(1)\n\
+               update t = spawn(work, a)\n\
+               join(t)\n\
+               get(a, 0)\n";
+    assert_eq!(run_compiled(src), "Number(42)\n");
+}
+
+#[test]
+fn spawn_rejects_thread_targets_that_reach_foreign_calls() {
+    let ctx = Context::create();
+    let mut cg = Codegen::new(&ctx);
+    let err = cg
+        .compile_entry("def f(a) ( inc(a)@python )\nupdate t = spawn(f, 1)\njoin(t)\n")
+        .expect_err("foreign target must be rejected");
+    assert!(err.contains("thread-safe"), "unexpected: {}", err);
+}
+
+#[test]
+fn free_releases_arrays_and_ignores_other_values() {
+    assert_eq!(run_compiled("free(arr(4))\n"), "Null\n");
+    assert_eq!(run_compiled("free(42)\n"), "Null\n");
+    assert_eq!(run_compiled("free(\"not an array\")\n"), "Null\n");
+}
+
+#[test]
+fn bit_builtins_lower_inline() {
+    assert_eq!(run_compiled("band(12, 10)\n"), "Number(8)\n");
+    assert_eq!(run_compiled("bor(12, 10)\n"), "Number(14)\n");
+    assert_eq!(run_compiled("bxor(12, 10)\n"), "Number(6)\n");
+    assert_eq!(run_compiled("bnot(0)\n"), "Number(-1)\n");
+    assert_eq!(run_compiled("shl(1, 4)\n"), "Number(16)\n");
+    assert_eq!(run_compiled("shr(-8, 1)\n"), "Number(-4)\n");
+}
+
+#[test]
+fn hash_is_stable_and_content_sensitive() {
+    assert_eq!(
+        run_compiled("hash(\"abc\") == hash(\"abc\")\n"),
+        "Boolean(true)\n"
+    );
+    assert_eq!(
+        run_compiled("hash(\"abc\") != hash(\"abd\")\n"),
+        "Boolean(true)\n"
+    );
+}
+
+#[test]
+fn update_in_loop_starts_from_its_binding() {
+    assert_eq!(
+        run_compiled(
+            "let(n = 3; update i = n)\nloop (i < 6) ( update i = i + 1 )\ni\n"
+        ),
+        "Number(6)\n"
     );
 }
 

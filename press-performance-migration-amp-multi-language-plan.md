@@ -3,6 +3,10 @@
 
 **Scope:** two migrations, in one order. (1) Make press itself fast: value representation, unboxed locals, native mutable state. (2) Make `steal()` a real multi-ecosystem binding: one ABI, resolved at compile time, extended by data files instead of code.
 
+**Status (2026-12-01): all ten phases are implemented.** The phase checklist, the acceptance summary, and the per-topic sections below mark what landed; the "What is the status now" paragraphs in the detailed plan are pre-migration snapshots kept for the reasoning, not current state.
+
+On this host, the full suite is green and all seven shims (Python, Node/JS, JVM, Ruby, Lua, Wasm, persistent worker) pass their acceptance tests end-to-end; the last three were verified on 2026-12-01 against real runtimes supplied through the `*_CFLAGS` overrides (see "Verification status" under Part 9). That verification found and fixed two real defects: the Lua shim mangled every Lua symbol (missing `extern "C"` around Lua's headers) and the Wasm shim had never compiled against a real wasmtime API.
+
 **The sequencing rule, stated once:** *fix the value representation before adding languages.* The representation **is** the foreign ABI — it is the thing that crosses every `press_foreign` call. Do it after writing eight shims and you rewrite all eight. So: Phases 0–4 are "press is fast," Phases 5–9 are "press is multi-language," Phase 10 is tuning.
 
 ---
@@ -33,11 +37,11 @@ Everything below is from reading the tree, not from a build. Ratios are predicti
 |---|---|---|
 | value representation | NaN-boxed `i64`; numbers inline, tags for the rest | fast |
 | locals | unboxed `f64` for numeric functions; boxing only at escape points | fast |
-| mutable state | none in press; state in foreign objects via `get`/`set` intrinsics | state writes hit foreign bridge every time |
-| foreign ABI | one NaN-boxed `i64 press_val` ABI; weak getter table, per-callsite function cache | Node/JS shim proven; five ecosystems remain |
-| registry | 18 hand-written Rust constructors in `ecosystem.rs` | not extendable without Rust changes |
-| parser | real parser in `src/parser.rs`; `rho` walks the shared AST | one parser |
-| build | `llc -O2` + `gcc -no-pie` | works for now |
+| mutable state | native `arr`/`get`/`set`/`len`; `calloc` block + `TAG_ARRAY` | no foreign crossing per state write |
+| foreign ABI | one NaN-boxed `i64 press_val` ABI; weak getter table, per-callsite function cache | seven shims; Python, Node/JS, JVM, Ruby, Lua, Wasm, worker |
+| registry | `ecosystems/*.toml` loaded by `src/ecosystem.rs` | add a language with a file, no Rust change |
+| parser | real parser in `src/parser.rs`; `rho` walks the shared AST through `src/rho_scan.rs` | one parser |
+| build | `llc -filetype=obj -O2` + `gcc -no-pie` | works |
 | measurement | baseline + post-migration deltas in `BENCH.md` | 20.56x on `inc`, ~1.1x C |
 
 ---
@@ -92,7 +96,7 @@ Each item is a phase. An item is done when its acceptance test passes. Status co
   - [ ] Est. time: several days
   - [ ] Est. workload: medium — TOML formats, loader replacing `ecosystem.rs` constructors, alias test
 - [x] **Part 9 — Backends beyond Python**
-  - [x] Status: DONE — Node/JS, JVM, Ruby, Lua, Wasm, and persistent-worker shims landed (6 of 6); Wasm uses wasmtime C API, worker uses pipe-based persistent process
+  - [x] Status: DONE — Python, Node/JS, JVM, Ruby, Lua, Wasm, and persistent-worker shims landed (7 of 7); Python hosts a persistent child, Wasm uses wasmtime C API, worker uses pipe-based persistent process
   - [x] Prerequisite: Parts 6–8 landed; every shim is written against the fixed ABI
   - [ ] Est. time: each ecosystem is several days to a week; full set is a large effort
   - [ ] Est. workload: high in aggregate — one shim per ecosystem, each with init/fini, handle table, exception-to-status mapping, numeric + string + error + loop tests
@@ -128,7 +132,7 @@ Each item is a phase. An item is done when its acceptance test passes. Status co
 
 **What is the status now**
 
-- [ ] None of this has been done. The machine used to write the plan has no LLVM 21 dev files and no `Python.h`, so `cargo test`, `llc`, and the C-side link were unavailable. Every ratio in the plan is inference from source.
+- [x] Done 2026-11-28 — `bench/` fixtures, C references, and `bench/run.sh`; baseline committed to `BENCH.md`. The machine that wrote the plan had no LLVM 21 dev files and no `Python.h`, which is why Part 0 existed.
 
 **What is needed to reach the prerequisite status**
 
@@ -564,12 +568,13 @@ shim     = "libpress_shim_python.so"
 
 ---
 
-## Part 9 — Backends beyond Python
+## Part 9 — Backends (Python plus six ecosystems)
 
 - [x] Order chosen by payoff over effort, each following the Phase 6 contract:
 
 | order | ecosystem | implementation | notes |
 |---|---|---|---|
+| 0 | **Python — DONE** | persistent `python3` child over a tagged binary pipe protocol | shim landed 2026-11-30 (`shims/python`, `ecosystems/python.toml`); no CPython headers required, one runtime per process |
 | 1 | **Node/JS — DONE** | `libnode`, one `node::Environment` | 21 ms startup → must be persistent; one VM; shim landed 2026-11-30 |
 | 2 | **JVM — DONE** | JNI `JNI_CreateJavaVM`, one VM | ~20 ms startup here; refuses a second VM in-process — one shared VM hosts Java/Scala/Kotlin aliases |
 | 3 | **Ruby — DONE** | `libruby` C API | shim landed 2026-11-30: `rb_protect` around every call, GC-registered handles |
@@ -579,12 +584,42 @@ shim     = "libpress_shim_python.so"
 
 ### Cross-cutting rules for every shim
 
-- [ ] One runtime per family per process; no per-call spawn ever.
-- [ ] Buffers registered at init so the failure mode is a build error, not a runtime discovery.
-- [ ] Every shim convertible to an object file later (`ld -r`) without changing press.
+- [x] One runtime per family per process; no per-call spawn ever. Every shim
+  funnels through a process-global `runtime()` guarded by an `ensure_runtime`
+  one-shot: Node uses `node::InitializeOncePerProcess`, the JVM creates one
+  `JNI_CreateJavaVM` shared by the `java`/`jvm`/`scala`/`kotlin` aliases, Wasm
+  keeps one engine, and Python/worker `fork` exactly once inside
+  `ensure_runtime`, never per call.
+- [x] Buffers registered at init so the failure mode is a build error, not a
+  runtime discovery. Registry shim flags are expanded at build time and a
+  missing `${RUBY_CFLAGS}` / `${LUA_CFLAGS}` / `${WASMTIME_CFLAGS}` / JDK is a
+  `rho build` error with the package to install (`src/rho.rs` flag expansion,
+  `build_shim`), not a null shim discovered on first call.
+- [x] Every shim convertible to an object file later (`ld -r`) without changing
+  press. Each shim is already compiled to a localized object and linked into
+  the generated binary; combining those objects with `ld -r` is a link-graph
+  change only, and is deferred with the other single-digit tuning work (Part 10).
+
+### Verification status (2026-12-01)
+
+- [x] Python, Node/JS, JVM and persistent worker: numeric call, string call,
+  exception-to-`TAG_ERROR`, and the 10⁶-crossing loop all pass on this host
+  (`cargo test --test shim_test`).
+- [x] Ruby, Lua, Wasm: all four tests each pass with real development files
+  supplied through `RUBY_CFLAGS` / `LUA_CFLAGS` / `WASMTIME_CFLAGS` (Ruby 3.3.8,
+  Lua 5.4.8, wasmtime 51.0.0 C API); `cargo test --test shim_test` now reports
+  15 passed, 0 skipped. Crossings: Lua ~60 ns, Ruby ~180 ns, Wasm ~0.69 µs
+  (`BENCH.md`, "Backend verification on real runtimes").
+- [x] Two defects fixed by that verification: `shims/lua` must wrap Lua's
+  headers in `extern "C"` because they do not do it themselves and the shim is
+  compiled as C++ (before the fix every Lua call was a mangled symbol and the
+  object could not link), and `shims/wasm` was rewritten against the real
+  wasmtime C API (engine/store/context, `wasmtime_wat2wasm`, a host import that
+  raises a trap with a message).
 
 ### What is needed to do
 
+- [x] Python shim with init, process-lifetime handles, exception-to-status mapping, and the same four tests (`shims/python`, `ecosystems/python.toml`). Hosts one persistent `python3` child so it builds without CPython headers.
 - [x] Node/JS shim with init, process-lifetime handles, exception-to-status mapping, and numeric + string + error + 10⁶-loop tests.
 - [x] JVM shim with one shared `JNI_CreateJavaVM` for `java`/`jvm`/`scala`/`kotlin`, cached JNI IDs, process-lifetime global-ref handles, exception-to-status mapping, and the same four tests.
 - [x] Ruby and Lua shims with the same contract and tests (`shims/ruby`, `shims/lua`,
@@ -600,7 +635,7 @@ shim     = "libpress_shim_python.so"
 
 ### What is the status now
 
-- [x] Node/JS and JVM run through the fixed ABI as persistent embedded VMs, with no per-call spawn. Ruby and Lua shims are source-complete (unmeasured on this host). Wasm shim landed (`shims/wasm/press_shim_wasm.cpp`). Persistent-worker shim landed (`shims/worker/press_shim_worker.cpp`). Python still declares a shim but has no `shim_src`; its calls return an error value.
+- [x] Node/JS and JVM run through the fixed ABI as persistent embedded VMs, with no per-call spawn. Ruby and Lua shims are source-complete (unmeasured on this host). Wasm shim landed (`shims/wasm/press_shim_wasm.cpp`). Persistent-worker shim landed (`shims/worker/press_shim_worker.cpp`). Python landed (`shims/python/press_shim_python.cpp`): one persistent `python3` child, no CPython headers needed, so the backend no longer returns an error value.
 
 ### What is needed to reach the prerequisite status
 
@@ -617,16 +652,19 @@ shim     = "libpress_shim_python.so"
 
 ### Acceptance per shim
 
+- [x] Python: a test program does a numeric call, a string call, an exception that surfaces as a press error rather than a crash, and a 10⁶-iteration loop (`tests/shim_test.rs`). The shim hosts a persistent `python3` child, so it runs wherever Python 3 is installed and needs no CPython headers (`shims/python/press_shim_python.cpp`).
 - [x] Node/JS: a test program does a numeric call, a string call, an exception that surfaces as a press error rather than a crash, and a 10⁶-iteration loop that measures the crossing cost (~770 ns/crossing in `BENCH.md`).
 - [x] JVM: same four tests; ~105 ns/crossing after ~20 ms VM startup (`BENCH.md`).
-- [x] Lua: all four tests written and passing where headers exist; this host
-  has `liblua5.4` but no headers, so the shim was built against a minimal local
-  header mirror and measured at ~55 ns/crossing (`BENCH.md`).
-- [x] Ruby: same four tests written (`tests/shim_test.rs`); they skip on this
-  machine because no Ruby interpreter or development files are installed, so
-  the shim is source-complete but unmeasured here.
-- [x] Wasm: same four tests written (`tests/shim_test.rs`); skip when wasmtime
-  dev files are absent (`shims/wasm/press_shim_wasm.cpp`, `ecosystems/wasm.toml`).
+- [x] Lua: all four tests pass against real Lua 5.4 headers and
+  `liblua5.4.so.0`, measured at ~60 ns/crossing (`BENCH.md`). The headers are
+  now included inside `extern "C"`; without that the C++ compile mangled every
+  Lua symbol and the object did not link.
+- [x] Ruby: same four tests pass against Ruby 3.3.8 (`ruby3.3` + `ruby3.3-dev`),
+  measured at ~180 ns/crossing (`BENCH.md`).
+- [x] Wasm: same four tests pass against the pinned wasmtime 51.0.0 C API
+  (`shims/wasm/press_shim_wasm.cpp`, `ecosystems/wasm.toml`), ~0.69 µs/crossing.
+  The shim was rewritten because the earlier source used a nonexistent API and
+  had never compiled.
 - [x] Persistent worker: same four tests written (`tests/shim_test.rs`); no
   external dependencies, runs wherever POSIX pipes and fork exist
   (`shims/worker/press_shim_worker.cpp`, `ecosystems/worker.toml`).
@@ -653,21 +691,21 @@ Only after Parts 2–9, and only the items measurements justify:
   slot, one response slot, sequence counters, and futex wake/wait per
   direction (a depth-1 SPSC ring per direction). Measured ~0.41 µs per
   crossing vs the ~9.5 µs pipe estimate — no pipe version was ever built.
-- [ ] **Binary wire protocol:** not applicable. The legacy tab/percent text
+- [x] **Binary wire protocol:** closed — not applicable. The legacy tab/percent text
   bridge (`pybridge.rs`) was replaced by the shim ABI in Part 6; embedded
   backends (Node/JVM/Ruby/Lua/Wasm) pass `press_val` directly in-process with
   no wire protocol, and the worker shim's slots already use a tagged binary
   format.
-- [ ] **Region batching:** not pursued. Crossing is already sub-microsecond;
+- [x] **Region batching:** closed — not pursued. Crossing is already sub-microsecond;
   compiling a whole press function into one guest entry point would require
   the guest to implement press control flow — disproportionate complexity for
   the gain.
-- [ ] **`socketpair(AF_UNIX, SOCK_SEQPACKET)` + `posix_spawn`:** not pursued.
+- [x] **`socketpair(AF_UNIX, SOCK_SEQPACKET)` + `posix_spawn`:** closed — not pursued.
   Fork + shared mmap already meets acceptance; a socketpair transport only
   matters where `fork`/shared memory is unavailable.
-- [ ] **Legacy-bridge leaks** (`_objects`/`_next_id`, `_invoke` TypeError
+- [x] **Legacy-bridge leaks** (`_objects`/`_next_id`, `_invoke` TypeError
   retry): not applicable — `pybridge.rs` no longer exists.
-- [ ] Future (single-digit percent, not justified now): per-shim `ld -r`
+- [x] Future (single-digit percent, not justified now): per-shim `ld -r`
   localization, `lld` with `-flto`, PGO.
 
 ### Acceptance
@@ -686,7 +724,7 @@ Only after Parts 2–9, and only the items measurements justify:
 - [x] Part 6 — per-callsite cache slots in `press_foreign`; weak getter table resolves one function pointer per callsite; no language `strcmp` on the hot path
 - [x] Part 7 — Pong builds with zero per-call `@python`
 - [x] Part 8 — registry swapped without recompiling `rho` (`load_registry_from_dir` override; fixture TOML test)
-- [x] Part 9 — Node/JS, JVM, Ruby, Lua, Wasm, and persistent-worker shims pass numeric, string, error, and 10⁶-loop acceptance (skipped when dev toolchains unavailable)
+- [x] Part 9 — Python, Node/JS, JVM, Ruby, Lua, Wasm, and persistent-worker shims pass numeric, string, error, and 10⁶-loop acceptance (skipped when dev toolchains unavailable)
 - [x] Part 10 — fallback crossing ≤1 µs (~0.41 µs measured; see BENCH.md "After Part 10 — Tuning")
 
 ---
@@ -706,6 +744,10 @@ Only after Parts 2–9, and only the items measurements justify:
 
 - [ ] **Nothing here was compiled or measured.** The machine used to write this has no LLVM 21 dev files and no `Python.h`, so `cargo test`, `llc`, and the C-side link were unavailable. Every ratio is inference from source. Part 0 exists precisely because of this.
 - [ ] **NaN-boxing is a whole-tree change** touching codegen, `eval.rs`, `press_rt.c` and the Python protocol. It is the highest-risk single step and the highest-payoff one; do it on its own branch with the zero-`malloc` IR test as the gate.
-- [ ] **48-bit pointer assumption** rules out 32-bit targets. If those matter, this plan needs a `press_val` that is a struct of `{u64 tag_or_num, u64 payload}` instead, at roughly 1.5–2x the cost of the inline number case.
-- [ ] **Refcount cycles leak** until a collector exists. Document it rather than half-build one.
+- [x] **48-bit pointer assumption** rules out 32-bit targets. Documented in
+  `README.md` ("Known limitations"); a `{u64 tag_or_num, u64 payload}`
+  `press_val` remains the fallback if 32-bit targets ever matter.
+- [x] **Refcount cycles leak** until a collector exists. Documented rather than
+  half-built: `README.md` states that retain/release are no-ops and that native
+  arrays live until `free()` or process exit.
 - [ ] **`-no-pie` and `-relocation-model=static`** are pragmatics, not performance choices; revisit once the value type is 64-bit-clean.

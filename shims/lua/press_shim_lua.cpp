@@ -7,9 +7,15 @@
 
 #include "../../runtime/press_shim.h"
 
+// Lua's headers do not wrap themselves in `extern "C"`, and this shim is
+// compiled as C++ (`g++`), so without this the ABI symbols would be mangled
+// (`luaL_newstate()` instead of `luaL_newstate`) and fail to link against
+// liblua.
+extern "C" {
 #include <lua.h>
 #include <lauxlib.h>
 #include <lualib.h>
+}
 
 #include <cstdio>
 #include <cstdlib>

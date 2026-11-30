@@ -626,7 +626,7 @@ fn build_with_llvm(root: &Path, shims: &[(String, LanguageDef)]) -> Result<PathB
         .args(&objects)
         .arg("-o")
         .arg(out.to_str().unwrap())
-        .args(["-O2", "-no-pie"])
+        .args(["-O2", "-no-pie", "-pthread"])
         .args(&ldflags)
         .args(&ldflags)
         .status()

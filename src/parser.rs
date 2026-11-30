@@ -298,6 +298,59 @@ pub fn parse_loop(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     ))
 }
 
+/// Parse one parenthesized expression group: `( expr )`. Returns the inner
+/// expression and the number of bytes consumed including the closing paren.
+fn parse_paren_group(s: &str) -> Result<(Expr, usize), String> {
+    if !s.starts_with('(') {
+        return Err("Expected (".to_string());
+    }
+    let mut depth = 1usize;
+    let mut close = 0usize;
+    for (idx, c) in s.char_indices().skip(1) {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = idx;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err("Unbalanced ( in group".to_string());
+    }
+    let inner = s[1..close].trim();
+    let (expr, _) = parse_expr(inner, 0)?;
+    Ok((expr, close + 1))
+}
+
+/// Parse `try(body)(handler)`. The handler is evaluated only when the body
+/// produces an error value, with `err` bound to the message.
+pub fn parse_try(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let (r, keyword_len) = if i[pos..].starts_with("try ") {
+        (&i[pos + 4..], 4)
+    } else {
+        (&i[pos + 3..], 3)
+    };
+    let trimmed = r.trim_start();
+    let ws = r.len() - trimmed.len();
+    let (body, consumed) = parse_paren_group(trimmed)?;
+    let rest = &trimmed[consumed..];
+    let handler_trimmed = rest.trim_start();
+    let ws2 = rest.len() - handler_trimmed.len();
+    let (handler, consumed2) = parse_paren_group(handler_trimmed)?;
+    Ok((
+        Expr::Try {
+            body: Box::new(body),
+            handler: Box::new(handler),
+        },
+        pos + keyword_len + ws + consumed + ws2 + consumed2,
+    ))
+}
+
 pub fn parse_if(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     let r = if i[pos..].starts_with("if ") {
         &i[pos + 3..]
@@ -357,7 +410,7 @@ pub fn parse_if(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     if td != 0 {
         return Err("Unbalanced ( in then branch".to_string());
     }
-    let tb = &then_content[..then_close];
+    let tb = then_content[..then_close].trim();
     let (tbody_expr, _) = parse_expr(tb, 0)?;
     rpos += then_close + 1; // skip past ')'
     // Skip whitespace to check for else
@@ -393,7 +446,7 @@ pub fn parse_if(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         if ed != 0 {
             return Err("Unbalanced ( in else branch".to_string());
         }
-        let fbody = &else_content[..else_close];
+        let fbody = else_content[..else_close].trim();
         let (fbody_expr, _) = parse_expr(fbody, 0)?;
         rpos += else_close + 1; // skip past ')'
         Some(Box::new(fbody_expr))
@@ -675,6 +728,13 @@ pub fn parse_expr(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         && (i.len() == pos + 1 || i.chars().nth(pos + 1).is_some_and(|c| c.is_whitespace()))
     {
         return Err("unexpected @ language without a preceding call".to_string());
+    }
+    if matches!(
+        i[pos..].chars().next(),
+        Some('t')
+    ) && (i[pos..].starts_with("try(") || i[pos..].starts_with("try "))
+    {
+        return parse_try(i, pos);
     }
     if i[pos..].starts_with("print(") {
         return parse_print(i, pos);

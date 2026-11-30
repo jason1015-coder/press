@@ -120,6 +120,10 @@ fn collect_steals(expr: &Expr, out: &mut Vec<RhoEntry>) {
             collect_steals(condition, out);
             collect_steals(body, out);
         }
+        Expr::Try { body, handler } => {
+            collect_steals(body, out);
+            collect_steals(handler, out);
+        }
         Expr::Block(items) => {
             for it in items {
                 collect_steals(it, out);

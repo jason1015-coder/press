@@ -205,6 +205,19 @@ fn test_parse_if_falsy_with_else() {
 }
 
 #[test]
+fn test_parse_if_with_spaces() {
+    let (expr, _) = parse_if("if (1) ( 42 ) else ( 7 )", 0).expect("parse_if failed");
+    match expr {
+        Expr::IfCond(cond, then_branch, else_branch) => {
+            assert_eq!(*cond, Expr::Number(1.0));
+            assert_eq!(*then_branch, Expr::Number(42.0));
+            assert_eq!(*else_branch.unwrap(), Expr::Number(7.0));
+        }
+        _ => panic!("unexpected expr variant"),
+    }
+}
+
+#[test]
 fn test_parse_if_condition_in_parens() {
     let (expr, _) = parse_if("if((1))(2)", 0).expect("parse_if failed");
     match expr {
@@ -724,6 +737,51 @@ fn test_negation_with_space() {
     match expr {
         Expr::Neg(e) => assert_eq!(*e, Expr::Number(3.0)),
         _ => panic!("expected Neg"),
+    }
+}
+
+#[test]
+fn test_eval_free_empties_the_array() {
+    let mut interp = new_interp();
+    let (upd, _) = press::parse_expr("update a = arr(3)", 0).expect("parse_expr failed");
+    interp.eval(&upd).unwrap();
+    let (free, _) = press::parse_expr("free(a)", 0).expect("parse_expr failed");
+    assert_eq!(interp.eval(&free).unwrap(), Value::Null);
+    let (len, _) = press::parse_expr("len(a)", 0).expect("parse_expr failed");
+    assert_eq!(interp.eval(&len).unwrap(), Value::Number(0.0));
+}
+
+#[test]
+fn test_eval_bit_builtins() {
+    let mut interp = new_interp();
+    for (src, want) in [
+        ("band(12, 10)", 8.0),
+        ("bor(12, 10)", 14.0),
+        ("bxor(12, 10)", 6.0),
+        ("bnot(0)", -1.0),
+        ("shl(1, 4)", 16.0),
+        ("shr(-8, 1)", -4.0),
+    ] {
+        let (expr, _) = press::parse_expr(src, 0).expect("parse_expr failed");
+        assert_eq!(interp.eval(&expr).unwrap(), Value::Number(want), "{}", src);
+    }
+}
+
+#[test]
+fn test_eval_hash_matches_compiled_semantics() {
+    let mut interp = new_interp();
+    let (abc, _) = press::parse_expr("hash(\"abc\")", 0).expect("parse_expr failed");
+    let (abc2, _) = press::parse_expr("hash(\"abc\")", 0).expect("parse_expr failed");
+    let (abd, _) = press::parse_expr("hash(\"abd\")", 0).expect("parse_expr failed");
+    let a = interp.eval(&abc).unwrap();
+    assert_eq!(a, interp.eval(&abc2).unwrap());
+    assert_ne!(a, interp.eval(&abd).unwrap());
+    match a {
+        Value::Number(n) => {
+            assert!(n >= 0.0 && n < 9_007_199_254_740_992.0);
+            assert_eq!(n.fract(), 0.0);
+        }
+        _ => panic!("hash must return a number"),
     }
 }
 

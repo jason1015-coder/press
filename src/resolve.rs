@@ -123,6 +123,10 @@ fn collect_bindings(expr: &Expr, scope: &mut Scope) {
             collect_bindings(condition, scope);
             collect_bindings(body, scope);
         }
+        Expr::Try { body, handler } => {
+            collect_bindings(body, scope);
+            collect_bindings(handler, scope);
+        }
         Expr::Block(items) => {
             for it in items {
                 collect_bindings(it, scope);
@@ -321,6 +325,14 @@ pub fn rewrite_expr(
             condition: Box::new(rewrite_expr(*condition, scope, press_names)?),
             body: Box::new(rewrite_expr(*body, scope, press_names)?),
         }),
+        Expr::Try { body, handler } => {
+            let mut inner = press_names.clone();
+            inner.insert("err".to_string());
+            Ok(Expr::Try {
+                body: Box::new(rewrite_expr(*body, scope, press_names)?),
+                handler: Box::new(rewrite_expr(*handler, scope, &inner)?),
+            })
+        }
         Expr::FunctionDef(n, p, b) => {
             let mut inner = press_names.clone();
             for param in &p {

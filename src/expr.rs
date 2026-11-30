@@ -79,6 +79,12 @@ pub enum Expr {
     FunctionDef(String, Vec<String>, Box<Expr>),
     FunctionCall(String, Vec<Expr>),
     IfCond(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
+    /// `try(body)(handler)` — evaluate `body`; if it yields an error value,
+    /// bind the message to `err` and evaluate `handler` instead.
+    Try {
+        body: Box<Expr>,
+        handler: Box<Expr>,
+    },
     /// The standard foreign-call shape: every call into an external-language
     /// library is written as `function(args)@lang`. The `@lang` tag is mandatory
     /// and addresses the installed language ecosystem that implements the call.
@@ -159,6 +165,11 @@ pub fn expr_to_string(expr: &Expr) -> String {
                 .join(", ");
             format!("{}({})", name, as_)
         }
+        Expr::Try { body, handler } => format!(
+            "try({})({})",
+            expr_to_string(body),
+            expr_to_string(handler)
+        ),
         Expr::IfCond(c, tb, fb) => {
             if let Some(fb) = fb.as_ref() {
                 format!(

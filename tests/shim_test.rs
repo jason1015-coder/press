@@ -112,29 +112,46 @@ fn header_dir_with(prefix: &str, file: &str) -> bool {
     false
 }
 
+fn python_available() -> bool {
+    locate("llc").is_some()
+        && locate("gcc").is_some()
+        && locate("g++").is_some()
+        && locate("python3").is_some()
+}
+
+/// A shim's development files can live outside the system directories (a local
+/// prefix, a downloaded C API tarball). `rho build` accepts `RUBY_CFLAGS`,
+/// `LUA_CFLAGS` and `WASMTIME_CFLAGS` as overrides, so an explicit `-I` there
+/// means the corresponding tests should run instead of skipping.
+fn env_include_override(var: &str) -> bool {
+    std::env::var(var)
+        .map(|value| value.split_whitespace().any(|flag| flag.starts_with("-I")))
+        .unwrap_or(false)
+}
+
 fn ruby_available() -> bool {
     locate("llc").is_some()
         && locate("gcc").is_some()
         && locate("g++").is_some()
         && locate("ruby").is_some()
-        && header_dir_with("ruby-", "ruby.h")
-        && library_present("libruby")
+        && (env_include_override("RUBY_CFLAGS")
+            || (header_dir_with("ruby-", "ruby.h") && library_present("libruby")))
 }
 
 fn lua_available() -> bool {
     locate("llc").is_some()
         && locate("gcc").is_some()
         && locate("g++").is_some()
-        && header_dir_with("lua5.", "lua.h")
-        && library_present("liblua5.")
+        && (env_include_override("LUA_CFLAGS")
+            || (header_dir_with("lua5.", "lua.h") && library_present("liblua5.")))
 }
 
 fn wasmtime_available() -> bool {
     locate("llc").is_some()
         && locate("gcc").is_some()
         && locate("g++").is_some()
-        && header_dir_with("wasmtime", "wasmtime.h")
-        && library_present("libwasmtime")
+        && (env_include_override("WASMTIME_CFLAGS")
+            || (header_dir_with("wasmtime", "wasmtime.h") && library_present("libwasmtime")))
 }
 
 fn worker_available() -> bool {
@@ -218,6 +235,54 @@ fn node_shim_handles_a_million_cached_crossings() {
     }
     let project = build_project(
         r#"steal( js @ javascript "true" )
+def count(n, acc)(if(n < 1)(acc)else(count(n - 1, inc(acc))))
+count(1000000, 0)
+"#,
+    );
+    let run = Command::new(&project.binary).output().expect("run press");
+    assert!(run.status.success(), "press exited with {:?}", run.status);
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains("1e+06"),
+        "stdout: {}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+}
+
+#[test]
+fn python_shim_numeric_string_and_exception() {
+    if !python_available() {
+        eprintln!("skipping: Python 3 not available");
+        return;
+    }
+    let project = build_project(
+        r#"steal( lib @ python "true" )
+print(inc(41))
+print(concat("press", "-python"))
+print(raise())
+"#,
+    );
+    let run = Command::new(&project.binary).output().expect("run press");
+    assert!(run.status.success(), "press exited with {:?}", run.status);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stdout.contains("Number(42)"), "stdout: {}", stdout);
+    assert!(stdout.contains("press-python"), "stdout: {}", stdout);
+    assert!(stdout.contains("Error("), "stdout: {}", stdout);
+    assert!(
+        stderr.contains("intentional"),
+        "exception did not reach the host: {}",
+        stderr
+    );
+}
+
+#[test]
+fn python_shim_handles_a_million_cached_crossings() {
+    if !python_available() {
+        eprintln!("skipping: Python 3 not available");
+        return;
+    }
+    let project = build_project(
+        r#"steal( lib @ python "true" )
 def count(n, acc)(if(n < 1)(acc)else(count(n - 1, inc(acc))))
 count(1000000, 0)
 "#,

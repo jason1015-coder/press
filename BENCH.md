@@ -162,23 +162,52 @@ Lua `error()` becomes a `TAG_ERROR` press value, process-lifetime handles as
 - Measured 2026-11-30 against `liblua5.4.so.0` with the press built by `rho
   build`. Caveat: this host has the Lua **runtime** library but no Lua headers,
   so the build was pointed at a minimal local `lua.h`/`lauxlib.h` that mirrors
-  the public 5.4 declarations (same ABI). Re-run with `liblua5.4-dev` installed
-  to confirm the numbers with the real headers.
+  the   public 5.4 declarations (same ABI). Confirmed 2026-12-01 against the real Lua
+  5.4.8 headers and `liblua5.4.so.0` (see "Backend verification on real
+  runtimes" below, ~60 ns/crossing after the `extern "C"` fix).
 - Error path verified: `raise()` prints `Error("[string ...]: press lua shim:
   intentional")` and the process still exits 0.
 
-### Ruby shim (source-complete, not measured here)
+### Ruby shim
 
 Same contract, with `rb_protect` around every call and
-`rb_gc_register_address` for handles. This host has **no Ruby at all** (no
-interpreter, headers, or `libruby`), so `tests/shim_test.rs` skipped the Ruby
-group and **no numbers are recorded**. Install `ruby-dev` / `ruby-devel` and
-rerun `cargo test --test shim_test`.
+`rb_gc_register_address` for handles. The original run on 2026-11-30 skipped
+the Ruby group because this host had no Ruby at all. It was measured
+2026-12-01 against Ruby 3.3.8 headers and `libruby-3.3.so`; see "Backend
+verification on real runtimes" below.
 
 Both registries resolve `${RUBY_CFLAGS}` / `${RUBY_LDFLAGS}` /
 `${LUA_CFLAGS}` / `${LUA_LDFLAGS}` from the host at build time and fail with a
 clear message when the development files are missing, so no absolute path is
 baked into the registry.
+
+## Backend verification on real runtimes (2026-12-01)
+
+All seven shims were re-run against real runtime libraries and headers — no
+hand-written header mirror, and no skipping. Two fixes were needed in the
+process: the Lua shim now wraps its Lua includes in `extern "C"` (Lua's
+headers do not do it, so every symbol was mangled when compiled as C++ and the
+object could not link), and the Wasm shim was rewritten against the actual
+wasmtime C API (the previous source used a made-up API and never compiled).
+
+Each row is a 10⁶-iteration tail-recursive press loop calling `inc` through the
+shim, median of 5 wall-clock runs including the ~1.4 ms process startup.
+
+| shim | runtime | 10⁶ crossings | per crossing |
+|---|---|---:|---:|
+| Lua | Lua 5.4.8 (real headers, `liblua5.4.so.0`) | 62 ms | ~60 ns |
+| Ruby | Ruby 3.3.8 (`libruby-3.3.so`, real headers) | 181 ms | ~180 ns |
+| Wasm | wasmtime 51.0.0 C API | 687 ms | ~0.69 µs |
+
+- Ruby and Lua match their previous estimates (Ruby was unmeasured; Lua was
+  ~55 ns through the header mirror). The Wasm number is new.
+- `cargo test --test shim_test` passes all 15 tests with no skips when the
+  development files are supplied through `LUA_CFLAGS` / `RUBY_CFLAGS` /
+  `WASMTIME_CFLAGS`; the availability check treats an explicit `-I` there as
+  "dev files present".
+- These numbers come from extracted packages (`ruby3.3` + `ruby3.3-dev`) and the
+  released wasmtime C API tarball, not from system installs; the CI workflow
+  installs the distro Ruby/Lua packages and the same pinned wasmtime tarball.
 
 ## After Part 10 — Tuning
 

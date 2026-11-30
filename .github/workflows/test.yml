@@ -2,9 +2,9 @@ name: Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
 jobs:
@@ -12,6 +12,7 @@ jobs:
     name: Test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
 
@@ -23,13 +24,59 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      # press pins LLVM 21 through inkwell/llvm-sys. llvm-sys' build script
+      # reads LLVM_SYS_211_PREFIX, so LLVM must exist before any cargo command
+      # that builds the crate - including `cargo check`.
+      - name: Install LLVM 21 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21
+          sudo apt-get install -y llvm-21-dev libpolly-21-dev zlib1g-dev libffi-dev libxml2-dev
+          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+
+      - name: Install LLVM 21 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@21
+          llvm_prefix="$(brew --prefix llvm@21)"
+          echo "LLVM_SYS_211_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+
+      # The shim tests compile a small C++ object per backend and run the
+      # resulting binary. Python needs only `python3` (the shim hosts it as a
+      # persistent child); Ruby, Lua and the JVM need their development files.
+      # Missing toolchains make the corresponding test skip, not fail.
+      - name: Install shim toolchains (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y g++ python3 ruby-dev liblua5.4-dev lua5.4 default-jdk
+          # The lua-dev package ships the headers; the interpreter package ships
+          # `lua5.4`. `rho build` checks for `lua`, so give it the usual name.
+          sudo ln -sf /usr/bin/lua5.4 /usr/local/bin/lua
+
+      # The Wasm shim is written against the pinned wasmtime C API. Fetch that
+      # release and point the registry's `${WASMTIME_*}` flags at it, so the
+      # Wasm tests execute instead of skipping for missing dev files.
+      - name: Install wasmtime C API (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          wasmtime=wasmtime-v51.0.0-x86_64-linux-c-api
+          curl -sSL -o "/tmp/$wasmtime.tar.xz" \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/$wasmtime.tar.xz"
+          tar -xJf "/tmp/$wasmtime.tar.xz" -C /tmp
+          echo "WASMTIME_CFLAGS=-I/tmp/$wasmtime/include" >> "$GITHUB_ENV"
+          echo "WASMTIME_LDFLAGS=-L/tmp/$wasmtime/lib -lwasmtime -Wl,-rpath,/tmp/$wasmtime/lib" >> "$GITHUB_ENV"
+
       - name: Cache cargo registry
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-registry-${{ hashFiles('Cargo.lock') }}
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Cache cargo build
         uses: actions/cache@v4
@@ -38,13 +85,13 @@ jobs:
           key: cargo-build-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Check
-        run: cargo check --all-targets 2>&1
+        run: cargo check --all-targets
 
       - name: Fmt check
-        run: cargo fmt --check 2>&1 || true
+        run: cargo fmt --check || true
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings 2>&1 || true
+        run: cargo clippy --all-targets -- -D warnings || true
 
       - name: Run tests
-        run: cargo test --quiet 2>&1
+        run: cargo test --no-fail-fast

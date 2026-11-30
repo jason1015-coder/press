@@ -231,12 +231,15 @@ inline void spin_pause() {
 }
 
 #ifdef __linux__
+// The region is MAP_SHARED and the peer is a different process, so these
+// must be process-shared futexes: FUTEX_*_PRIVATE would hash the address
+// against the caller's own mm and no wake would ever cross the fork.
 inline void futex_wait(uint32_t *seq, uint32_t last) {
-  syscall(SYS_futex, seq, FUTEX_WAIT_PRIVATE, static_cast<int>(last), nullptr);
+  syscall(SYS_futex, seq, FUTEX_WAIT, static_cast<int>(last), nullptr);
 }
 
 inline void futex_wake(uint32_t *seq) {
-  syscall(SYS_futex, seq, FUTEX_WAKE_PRIVATE, 1);
+  syscall(SYS_futex, seq, FUTEX_WAKE, 1);
 }
 #else
 inline void futex_wait(uint32_t *, uint32_t) { sched_yield(); }

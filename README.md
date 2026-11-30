@@ -7,9 +7,10 @@ press is a small LLVM-compiled language with a package tool (`rho`) for recordin
 | Binary | Purpose |
 |--------|---------|
 | `presslang` | REPL for ad-hoc evaluation of the press expression subset (interpreter) |
-| `rho` | Package tool: `rho deps`, `rho build`, `rho sandbox` |
+| `rho` | Package tool: `rho build`, `rho index`, `rho sandbox`, `rho get` |
+| `press_bench` | Benchmark harness used by `bench/run.sh` |
 
-Both binaries are built from this workspace.
+All three binaries are built from this workspace.
 
 ## Quick start
 
@@ -17,6 +18,13 @@ Build the release binaries:
 
 ```bash
 cargo build --release
+```
+
+press links LLVM 21. If `llvm-config` for LLVM 21 is not on `PATH`, point the build
+at it first (see [Building](#building)):
+
+```bash
+LLVM_SYS_211_PREFIX=/usr/lib/llvm-21 cargo build --release
 ```
 
 Run the REPL:
@@ -59,6 +67,15 @@ let( a, b = 5; a )
 
 The form is `let( bindings; body )` where bindings are separated by `;` and the last expression is the body. A binding can be `name = default` or just `name`.
 
+`update name = value` introduces a mutable variable, and a later `update` of the
+same name replaces its value:
+
+```
+update x = 1
+update x = x + 1
+x                 // 2
+```
+
 ### Conditionals
 
 ```
@@ -88,6 +105,19 @@ add(1, 2)
 
 `def name(params) ( body )` defines a function. Calls use `name(arg1, arg2, ...)`. Each call evaluates the body in a fresh scope where params are bound to the argument values.
 
+### Arrays
+
+```
+update a = arr(10)   // 10-element array, zero-filled
+get(a, 3)            // read element 3
+set(a, 3, 42)        // write element 3
+len(a)               // 10
+```
+
+`arr` allocates a native block of `press_val`; `get`, `set` and `len` lower to
+direct indexing, so stateful programs do not cross into another language to
+read or write state.
+
 ### Imports (steal)
 
 ```
@@ -106,13 +136,33 @@ steal( lib2 @ c "sudo apt install -y libfoo-dev" )
 
 When a custom command is present it is used instead of the language's built-in install template for that entry.
 
+A steal can be aliased, and `use()` pulls a library's members into scope
+without binding the library itself:
+
+```
+steal( numpy @ python as np )   // bind this steal under the shorter name `np`
+use( requests @ python )        // bring a library's members into scope
+```
+
+### Foreign calls
+
+A bare call is resolved once per module against the steals and uses in scope;
+the ecosystem is no longer repeated on every call. An explicit suffix still
+wins when inference would be ambiguous:
+
+```
+inc(41)          // resolved from the module's steal/use scope
+inc(41)@python   // explicit override
+```
+
 ## What it does
 
-- Press code names libraries from other ecosystems with `steal()`.
-- `rho deps` scans every `.pressl` file in the project for `steal()` forms, writes `rho.list` grouped by language, and prints the dependency list.
-- `rho build` generates `rho.list` from `.pressl` files, installs each language and its libraries into a per-project sandbox under `pressCACHE/<language>/`, and then builds the project through LLVM. It returns the executable path on success, or an error on failure.
+- Press code names libraries from other ecosystems with `steal()` and possibly `use()`.
+- Foreign names are resolved once per module by `src/resolve.rs`, shared by codegen and the interpreter, so a call is bound at compile time instead of carrying an `@language` annotation to every site.
+- `rho index` writes `pressINDEX/<language>/<library>.json` member lists from each registry entry's index command; the resolver uses them for `use()` members and "did you mean" errors.
+- `rho build` generates `rho.list` from `.pressl` files, installs each language and its libraries into a per-project sandbox under `pressCACHE/<language>/`, compiles the required shims, and builds the project through LLVM. It returns the executable path on success, or an error on failure.
 - `rho sandbox <language>` prints the sandbox path for a language.
-- `rho get <library>@<language>` is kept for compatibility and records the dependency in `rho.list` (deprecated in favor of `rho build`/`rho deps`).
+- `rho get <library>@<language>` is kept for compatibility and records the dependency in `rho.list` (deprecated in favor of `rho build`/`rho index`).
 
 ## Project layout
 
@@ -123,37 +173,73 @@ When a custom command is present it is used instead of the language's built-in i
 
 ## Supported ecosystems
 
-The registry in `src/ecosystem.rs` covers these languages today:
+Languages are registry data, not Rust code: one TOML file per entry in
+[`ecosystems/`](ecosystems). Adding a language is a new file (plus, if it needs
+a shim, a pointer to the shim source, and an entry in the embedded registry in
+`src/ecosystem.rs`). A directory passed to `load_registry_from_dir` overrides
+the embedded set without recompiling `rho`. `tests/import_all_languages_test.rs`
+keeps the two in sync and imports every language through the real compile path.
 
-| Language | Manager | Install |
-|----------|---------|--------|
-| Python | pip | Auto (`pip3 install --target ...`) |
-| JavaScript | npm | Auto (`npm install --prefix ...`) |
-| TypeScript | npm | Auto (`npm install --save-dev ...`) |
-| Rust | cargo | Auto (`cargo add`) |
-| Go | go | Auto (`go get`) |
-| C | cc/clang | Custom commands only |
-| C++ | g++/clang++ | Custom commands only |
-| Swift | swift | Custom commands only |
-| PHP | composer | Custom commands only |
-| Java | javac | Custom commands only |
-| Scala | sbt | Custom commands only |
-| Kotlin | kotlinc | Custom commands only |
-| F# | dotnet | Custom commands only |
-| F | fsharp | Custom commands only |
-| C# | dotnet | Custom commands only |
+| Language keys | Manager | Install |
+|---------------|---------|---------|
+| `python`, `py`, `py3` | pip | Auto (`pip3 install --target ...`) |
+| `python-binary` / `python-wheel` | pip | Wheel-only variants |
+| `javascript`, `js`, `node`, `nodejs` | npm | Auto (`npm install --prefix ...`) |
+| `typescript` | npm | Auto (`npm install --save-dev ...`) |
+| `rust` | cargo | Auto (`cargo add`) |
+| `go` | go | Auto (`go get`) |
+| `ruby`, `rb`, `ruby3`, `mri` | gem | Auto (`gem install --install-dir ...`) |
+| `lua`, `lua5`, `lua54` | luarocks | Auto (`luarocks --tree ... install`) |
+| `java`, `jvm`, `scala`, `kotlin` | JVM | Shared JVM shim; custom install |
+| `wasm`, `wat`, `wasm32` | - | Registry entry for the Wasm shim |
+| `worker`, `any`, `fallback` | - | Persistent-worker shim for runtimes that cannot be embedded |
+| `c`, `cpp`, `csharp`, `f`, `fsharp`, `php`, `swift` | host tool | Custom commands / host toolchain |
+| `custom` | - | Declares a library with no automatic install |
 
-Every language is treated equally: each has a sandbox directory under `pressCACHE/`, and `rho build` installs its dependencies there through the language's package manager or a custom command. Languages without a built-in install template (C, C++, Swift, PHP, Java, Scala, Kotlin, F#, F, C#) rely on custom commands in `steal()`.
+Every language is treated equally: each has a sandbox directory under
+`pressCACHE/`, and `rho build` installs its dependencies there through the
+language's package manager or a custom command. Languages without a built-in
+install template rely on custom commands in `steal()`.
+
+### Foreign backends
+
+The foreign ABI is one NaN-boxed `press_val` contract
+(`runtime/press_shim.h`, mirrored by `src/abi.rs`). `rho build` compiles the
+shims a project needs, localizes their symbols, and links them; generated IR
+declares weak getters, so a binary without a shim returns an error value rather
+than failing to link.
+
+| Shim | Runtime model |
+|------|---------------|
+| `shims/python` | One persistent `python3` child; no CPython headers required |
+| `shims/node` | One embedded Node/V8 environment |
+| `shims/jvm` | One shared `JNI_CreateJavaVM` for Java/Scala/Kotlin |
+| `shims/ruby` | Embedded `libruby`, `rb_protect` around every call |
+| `shims/lua` | Embedded Lua, `lua_pcall` around every call |
+| `shims/wasm` | Wasmtime engine and guest module |
+| `shims/worker` | Forked persistent worker over shared-memory mailboxes |
+
+Each shim maps guest exceptions onto `PRESS_STATUS_THROW`; a guest traceback
+never reaches the host as a crash.
 
 ## Source layout
 
 - `src/main.rs` — presslang REPL (expression subset)
-- `src/rho.rs` — `rho` binary (`deps`, `build`, `sandbox`, `get`)
-- `src/ecosystem.rs` — language registry, `rho.list` types, sandbox paths
-- `src/parser.rs` — expression parser including `steal()`
+- `src/rho.rs` — `rho` binary (`build`, `index`, `sandbox`, `get`)
+- `src/codegen.rs` — LLVM codegen: NaN-boxed values, unboxed locals, native arrays, foreign calls
+- `src/value.rs` — `press_val` NaN-boxing constants and encode/decode helpers
+- `src/abi.rs` — Rust mirror of the C shim ABI plus the compile-time getter table
+- `src/resolve.rs` — shared `steal()`/`use()` name resolver for codegen and the interpreter
+- `src/rho_scan.rs` — AST-based `steal()` scanner used by `rho`
+- `src/ecosystem.rs` — TOML registry loader, `rho.list` types, sandbox paths
+- `src/parser.rs` — expression parser including `steal()`, `use()` and `as` aliases
 - `src/eval.rs` — interpreter for the REPL
-- `src/expr.rs` — expression/ value types
+- `src/expr.rs` — expression/value types
 - `src/lib.rs` — library root
+- `ecosystems/` — one TOML file per language
+- `runtime/press_shim.h` — the stable foreign ABI header
+- `shims/` — one implementation per foreign backend
+- `bench/` — fixtures, C references and `run.sh`; results live in `BENCH.md`
 
 ## Building
 
@@ -163,11 +249,22 @@ Every language is treated equally: each has a sandbox directory under `pressCACH
 cargo build --release
 ```
 
-This produces `target/release/presslang` and `target/release/rho`.
+This produces `target/release/presslang`, `target/release/rho` and
+`target/release/press_bench`.
 
 ### Requirements for `rho build`
 
-`rho build` requires LLVM/Clang toolchain (`clang`, `llc`, `gcc`) and the host toolchains for the languages used in the project (pip, npm, cargo, go, ... as needed). When a required toolchain is missing, `rho build` reports which command to verify.
+Building press itself needs LLVM 21 development files. With the distro layout:
+
+```bash
+LLVM_SYS_211_PREFIX=/usr/lib/llvm-21 cargo build --release
+```
+
+`rho build` needs `llc` and a C/C++ toolchain (`gcc`/`g++` or `clang`), plus the
+host toolchains for the languages used in the project (pip, npm, cargo, go,
+...). A shim that needs development files is built only when its language is
+present; missing files make that shim a build error, not a runtime surprise.
+When a required command is missing, `rho build` reports which one to verify.
 
 ### Release .deb package (Ubuntu)
 
@@ -200,14 +297,18 @@ The package installs `presslang` and `rho` into `/usr/bin`.
 
 ### CI test workflow
 
-The `test.yml` workflow runs on every push and pull request. It:
+The `test.yml` workflow runs on every push and pull request to `main` or
+`master`. It installs LLVM 21, then:
 
 - Checks the build with `cargo check --all-targets`
 - Runs `cargo fmt --check`
 - Runs `cargo clippy --all-targets`
-- Runs `cargo test`
+- Runs `cargo test --no-fail-fast`
 
-It runs on `ubuntu-latest` and `macos-latest`.
+It runs on `ubuntu-latest` and `macos-latest`. Linux also installs `g++`,
+`python3`, `ruby-dev`, `liblua5.4-dev` and `default-jdk` so the backend tests
+execute instead of skipping. A shim whose development files are absent still
+skips its tests rather than failing.
 
 ## Running tests
 
@@ -215,18 +316,42 @@ It runs on `ubuntu-latest` and `macos-latest`.
 cargo test
 ```
 
-The integration tests live in `tests/repl_test.rs` and exercise the REPL end-to-end:
+Test files:
 
-- `def` with body storage and function calls
-- `let` with bindings and body
-- `if` with and without `else`
-- `loop` with zero iterations
-- `steal` import recording
-- literals: numbers, strings, booleans, null
+- `tests/repl_test.rs` — REPL end-to-end: `def`, `let`, `if`, `loop`, `steal`, literals
+- `tests/codegen_test.rs` — LLVM IR shape: no allocation on the arithmetic path, NaN-boxing, native arrays
+- `tests/parser_eval_test.rs` — parser and interpreter behavior
+- `tests/resolve_test.rs` — steal/use resolution order, aliases, shadowing and ambiguity errors
+- `tests/rho_test.rs` — `rho` scanner and `rho.list` output
+- `tests/shim_test.rs` — one backend per shim: numeric call, string call, exception-to-error, and a 10⁶-crossing loop; tests skip when a runtime's development files are absent. Point `LUA_CFLAGS`, `RUBY_CFLAGS` or `WASMTIME_CFLAGS` at a non-system prefix (the value must contain an `-I`) and the matching tests run against those files instead.
+- `tests/import_all_languages_test.rs` — imports every language in `ecosystems/`: checks the compiled registry matches the on-disk TOML files exactly, then parses, resolves, `rho`-scans and LLVM-compiles `steal( lib @ <language> )` for each primary key, alias and `use()` spelling. Adding a language file without embedding it in `environment_languages()` fails this test.
 
 ## Status
 
-Press is now compiled through LLVM via `rho build`. The ecosystem side spans many languages, each with its own per-project sandbox under `pressCACHE/`. Per-ecosystem install behavior, compilation, and linking are still being fleshed out: the LLVM path treats the `.pressl` entry point as the front-end input and requires clang/llc/gcc, and a real press-to-LLVM compiler would replace that bridge.
+Press compiles ahead of time through LLVM. Values are NaN-boxed, numeric locals
+stay unboxed, arrays are native, and foreign calls go through one stable ABI
+with compile-time resolution. Seven backends are implemented (Python, Node/JS,
+JVM, Ruby, Lua, Wasm, persistent worker). Current performance deltas and the
+migration plan are recorded in [`BENCH.md`](BENCH.md) and
+[`press-performance-migration-amp-multi-language-plan.md`](press-performance-migration-amp-multi-language-plan.md).
+
+## Known limitations
+
+These are deliberate decisions from the migration plan, documented rather than
+half-implemented:
+
+- **64-bit targets only.** A `press_val` is a NaN-boxed `u64`: an `f64` inline,
+  otherwise a tag plus a 48-bit payload. This assumes 64-bit pointers that fit
+  in 48 bits (x86-64 and aarch64 Linux/macOS); 32-bit targets are not supported.
+- **No cycle collector.** `press_retain` and `press_release` are no-ops; numbers,
+  booleans and null are immediates and string literals are immortal globals.
+  Native arrays are `calloc`'d blocks that live until `free(a)` or process exit,
+  so a program that allocates arrays in a loop without freeing them grows RSS.
+- **Shims are process-global and not thread-safe.** Each backend owns one
+  runtime per process (one Node environment, one JVM, one Lua state, one Python
+  child). `spawn()` therefore rejects a target that reaches a foreign call at
+  compile time, and `join()` is the only synchronization point; the interpreter
+  runs `spawn` inline.
 
 ## License
 

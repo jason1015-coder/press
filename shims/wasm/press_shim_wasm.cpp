@@ -2,13 +2,21 @@
 // -fvisibility=hidden; only press_shim_wasm() is exported.
 //
 // The shim speaks the ABI in runtime/press_shim.h / src/abi.rs. A wasmtime
-// trap becomes a press error value, never a host crash. Guest modules are
-// instantiated from bytes stored in a `.pressguest` section; the bootstrap
-// module below provides inc/add/concat/raise/eval for acceptance testing.
+// trap becomes a press error value, never a host crash. The bootstrap module
+// below provides inc/add/raise/eval for acceptance testing; it imports one
+// host function, `press_raise`, purely so a guest `raise()` can produce a trap
+// with a message (wasm has no way to carry trap text on its own).
+//
+// Values cross as i64 press_val bits unless the guest signature says f64, in
+// which case the shim unboxes/boxes the number at the boundary. `concat` is
+// implemented on the host because a wasm guest cannot allocate press strings
+// without a shared allocator; real guest modules would export their own
+// string entry points over linear memory.
 
 #include "../../runtime/press_shim.h"
 
 #include <wasmtime.h>
+#include <wasmtime/wat.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -19,15 +27,15 @@
 namespace {
 
 struct Runtime {
-  wasmtime_engine_t *engine = nullptr;
+  wasm_engine_t *engine = nullptr;
   wasmtime_store_t *store = nullptr;
-  wasmtime_instance_t *instance = nullptr;
+  wasmtime_context_t *context = nullptr;
+  wasmtime_instance_t instance = {};
+  bool have_instance = false;
   bool attempted = false;
   bool ready = false;
-  // Opaque guest objects: process-lifetime handles into a wasmtime_ref_t-ish
-  // table. Wasmtime does not expose a general handle table for arbitrary
-  // refs, so we store `wasmtime_val_t` copies of foreign returns and index
-  // into this vector. Entries are never removed except via `release()`.
+  // Opaque guest objects: process-lifetime handles into a vector of
+  // `wasmtime_val_t` copies. Entries are never removed except via `release()`.
   std::vector<wasmtime_val_t> handles;
 };
 
@@ -43,6 +51,56 @@ press_status fail(press_val *out, const char *message, press_status status) {
   return status;
 }
 
+std::string byte_vec_to_string(const wasm_byte_vec_t &vec) {
+  return std::string(vec.data, vec.size);
+}
+
+std::string error_text(wasmtime_error_t *err) {
+  wasm_name_t message;
+  wasmtime_error_message(err, &message);
+  std::string text = byte_vec_to_string(message);
+  wasm_byte_vec_delete(&message);
+  wasmtime_error_delete(err);
+  return text;
+}
+
+std::string trap_text(wasm_trap_t *trap) {
+  wasm_message_t message;
+  wasm_trap_message(trap, &message);
+  std::string text = byte_vec_to_string(message);
+  wasm_byte_vec_delete(&message);
+  wasm_trap_delete(trap);
+  return text;
+}
+
+// Host import: raise a trap whose message names the guest's intent, so the
+// press side sees a normal error value with a useful message.
+wasm_trap_t *press_raise_callback(void *, wasmtime_caller_t *,
+                                  const wasmtime_val_t *, size_t,
+                                  wasmtime_val_t *, size_t) {
+  static const char kMessage[] = "press wasm shim: intentional";
+  return wasmtime_trap_new(kMessage, sizeof(kMessage) - 1);
+}
+
+const char kWat[] =
+    "(module\n"
+    "  (import \"env\" \"press_raise\" (func $press_raise))\n"
+    "  (func $inc (param $x f64) (result f64)\n"
+    "    (f64.add (local.get $x) (f64.const 1)))\n"
+    "  (func $add (param $a f64) (param $b f64) (result f64)\n"
+    "    (f64.add (local.get $a) (local.get $b)))\n"
+    "  (func $raise\n"
+    "    (call $press_raise)\n"
+    "    (unreachable))\n"
+    "  (func $eval (param $src i64) (result f64)\n"
+    "    ;; eval cannot be implemented in pure wasm without host imports.\n"
+    "    (f64.const 0))\n"
+    "  (export \"inc\" (func $inc))\n"
+    "  (export \"add\" (func $add))\n"
+    "  (export \"raise\" (func $raise))\n"
+    "  (export \"eval\" (func $eval))\n"
+    ")\n";
+
 press_status ensure_runtime(press_val *out) {
   Runtime &rt = runtime();
   if (rt.ready) return PRESS_STATUS_OK;
@@ -50,127 +108,73 @@ press_status ensure_runtime(press_val *out) {
     return fail(out, "Wasm runtime initialization failed earlier", PRESS_STATUS_ERR);
   rt.attempted = true;
 
-  rt.engine = wasmtime_engine_new();
-  if (!rt.engine) return fail(out, "wasmtime_engine_new failed", PRESS_STATUS_ERR);
+  rt.engine = wasm_engine_new();
+  if (!rt.engine) return fail(out, "wasm_engine_new failed", PRESS_STATUS_ERR);
   rt.store = wasmtime_store_new(rt.engine, nullptr, nullptr);
   if (!rt.store) return fail(out, "wasmtime_store_new failed", PRESS_STATUS_ERR);
+  rt.context = wasmtime_store_context(rt.store);
+  if (!rt.context) return fail(out, "wasmtime_store_context failed", PRESS_STATUS_ERR);
 
-  // Bootstrap WAT module: inc, add, concat, raise, eval.
-  static const char kWat[] =
-      "(module\n"
-      "  (func $inc (param $x f64) (result f64)\n"
-      "    (local.get $x)\n"
-      "    (f64.const 1)\n"
-      "    (f64.add))\n"
-      "  (func $add (param $a f64) (param $b f64) (result f64)\n"
-      "    (local.get $a)\n"
-      "    (local.get $b)\n"
-      "    (f64.add))\n"
-      "  (func $concat (param $a f64) (param $b f64) (result f64)\n"
-      "    ;; Numbers passed through for test purposes; real string concat needs\n"
-      "    ;; host string support which wasm cannot reach without imports.\n"
-      "    (local.get $a))\n"
-      "  (func $raise (param $x f64) (result f64)\n"
-      "    (unreachable))\n"
-      "  (func $eval (param $src f64) (result f64)\n"
-      "    ;; eval cannot be implemented in pure wasm without host imports;\n"
-      "    ;; return 0 as a placeholder.\n"
-      "    (f64.const 0))\n"
-      "  (export \"inc\" (func $inc))\n"
-      "  (export \"add\" (func $add))\n"
-      "  (export \"concat\" (func $concat))\n"
-      "  (export \"raise\" (func $raise))\n"
-      "  (export \"eval\" (func $eval))\n"
-      ")";
-
-  wasmtime_byte_t wat_bytes[kWat ? strlen(kWat) : 0];
-  size_t wat_len = strlen(kWat);
-  memcpy(wat_bytes, kWat, wat_len);
+  wasm_byte_vec_t wasm;
+  wasmtime_error_t *err = wasmtime_wat2wasm(kWat, strlen(kWat), &wasm);
+  if (err) {
+    std::string text = "wasmtime_wat2wasm: " + error_text(err);
+    return fail(out, text.c_str(), PRESS_STATUS_ERR);
+  }
 
   wasmtime_module_t *module = nullptr;
-  wasmtime_error_t *err = wasmtime_module_new(rt.engine, wat_bytes, wat_len, &module);
+  err = wasmtime_module_new(rt.engine,
+                            reinterpret_cast<const uint8_t *>(wasm.data),
+                            wasm.size, &module);
+  wasm_byte_vec_delete(&wasm);
   if (err) {
-    std::string text = "wasmtime_module_new: ";
-    if (err->message) text += err->message;
-    wasmtime_error_delete(err);
+    std::string text = "wasmtime_module_new: " + error_text(err);
     return fail(out, text.c_str(), PRESS_STATUS_ERR);
   }
 
-  wasmtime_instance_t inst;
-  wasmtime_trap_t *trap = nullptr;
-  err = wasmtime_instance_new(rt.store, module, nullptr, 0, &inst, &trap);
+  wasm_functype_t *raise_ty = wasm_functype_new_0_0();
+  wasmtime_func_t raise_func;
+  wasmtime_func_new(rt.context, raise_ty, press_raise_callback, nullptr, nullptr,
+                    &raise_func);
+  wasm_functype_delete(raise_ty);
+
+  wasmtime_extern_t import;
+  import.kind = WASMTIME_EXTERN_FUNC;
+  import.of.func = raise_func;
+
+  wasm_trap_t *trap = nullptr;
+  err = wasmtime_instance_new(rt.context, module, &import, 1, &rt.instance, &trap);
+  wasmtime_module_delete(module);
   if (trap) {
-    std::string text = "wasmtime_instance_new trap: ";
-    if (trap->message) text += trap->message;
-    wasmtime_trap_delete(trap);
-    wasmtime_module_delete(module);
+    std::string text = "wasmtime_instance_new trap: " + trap_text(trap);
     return fail(out, text.c_str(), PRESS_STATUS_ERR);
   }
   if (err) {
-    std::string text = "wasmtime_instance_new: ";
-    if (err->message) text += err->message;
-    wasmtime_error_delete(err);
-    wasmtime_module_delete(module);
+    std::string text = "wasmtime_instance_new: " + error_text(err);
     return fail(out, text.c_str(), PRESS_STATUS_ERR);
   }
-  rt.instance = new wasmtime_instance_t(inst);
-  wasmtime_module_delete(module);
+
+  rt.have_instance = true;
   rt.ready = true;
   return PRESS_STATUS_OK;
 }
 
-wasmtime_val_t press_to_wasm(press_val v) {
-  wasmtime_val_t val;
-  val.kind = WASMTIME_I64;
-  if (press_is_number(v)) {
-    int64_t bits;
-    double d = press_as_number(v);
-    memcpy(&bits, &d, sizeof(bits));
-    val.of.i64 = bits;
-  } else {
-    switch (press_tag(v)) {
-      case PRESS_TAG_NULL:
-        val.of.i64 = 0;
-        break;
-      case PRESS_TAG_BOOL_TRUE:
-        val.of.i64 = 1;
-        break;
-      case PRESS_TAG_BOOL_FALSE:
-        val.of.i64 = 0;
-        break;
-      case PRESS_TAG_STR:
-        // Pass the string pointer as an i64; the guest can only echo it back
-        // without host string imports.
-        val.of.i64 = static_cast<int64_t>(press_payload(v));
-        break;
-      case PRESS_TAG_FOREIGN: {
-        uint64_t index = press_payload(v);
-        Runtime &rt = runtime();
-        if (index != 0 && index <= rt.handles.size()) {
-          val = rt.handles[index - 1];
-        } else {
-          val.of.i64 = 0;
-        }
-        break;
-      }
-      default:
-        val.of.i64 = 0;
-        break;
-    }
+wasmtime_val_t press_to_wasm(press_val v, wasm_valkind_t kind) {
+  wasmtime_val_t val = {};
+  if (kind == WASM_F64) {
+    val.kind = WASMTIME_F64;
+    val.of.f64 = press_is_number(v) ? press_as_number(v) : 0.0;
+    return val;
   }
+  val.kind = WASMTIME_I64;
+  val.of.i64 = static_cast<int64_t>(v);
   return val;
 }
 
-press_status wasm_to_press(press_val *out, wasmtime_store_t *store,
-                           const wasmtime_val_t &val) {
-  Runtime &rt = runtime();
-  if (val.kind == WASMTIME_I64) {
-    // Interpret the i64 as NaN-boxed press_val bits directly.
-    if (out) *out = static_cast<uint64_t>(val.of.i64);
-    return PRESS_STATUS_OK;
-  }
-  if (out) *out = press_tagged(PRESS_TAG_NULL, 0);
-  return PRESS_STATUS_OK;
+press_val wasm_to_press(const wasmtime_val_t &val) {
+  if (val.kind == WASMTIME_F64) return press_number(val.of.f64);
+  if (val.kind == WASMTIME_I64) return static_cast<uint64_t>(val.of.i64);
+  return press_tagged(PRESS_TAG_NULL, 0);
 }
 
 press_status call_export(const char *name, const press_val *args, uint32_t argc,
@@ -181,46 +185,50 @@ press_status call_export(const char *name, const press_val *args, uint32_t argc,
   if (status != PRESS_STATUS_OK) return status;
 
   Runtime &rt = runtime();
-  wasmtime_store_t *store = rt.store;
-
-  wasmtime_func_t func;
-  bool found = wasmtime_instance_export_get(rt.instance, name, &func);
-  if (!found) {
-    return fail(out, std::string("wasm export not found: ").c_str(), PRESS_STATUS_ERR);
+  wasmtime_extern_t item;
+  if (!wasmtime_instance_export_get(rt.context, &rt.instance, name, strlen(name),
+                                    &item)) {
+    std::string text = std::string("wasm export not found: ") + name;
+    return fail(out, text.c_str(), PRESS_STATUS_ERR);
   }
+  if (item.kind != WASMTIME_EXTERN_FUNC) {
+    wasmtime_extern_delete(&item);
+    std::string text = std::string("wasm export is not a function: ") + name;
+    return fail(out, text.c_str(), PRESS_STATUS_ERR);
+  }
+  wasmtime_func_t func = item.of.func;
+  wasmtime_extern_delete(&item);
 
-  size_t n_params = wasmtime_func_param_arity(&func);
-  size_t n_results = wasmtime_func_result_arity(&func);
-  if (argc != n_params) {
+  // `wasmtime_func_type` returns a borrowed type; the store owns it.
+  const wasm_functype_t *ty = wasmtime_func_type(rt.context, &func);
+  if (!ty) return fail(out, "wasmtime_func_type failed", PRESS_STATUS_ERR);
+  const wasm_valtype_vec_t *params = wasm_functype_params(ty);
+  const wasm_valtype_vec_t *results = wasm_functype_results(ty);
+  if (argc != params->size)
     return fail(out, "wasm function arity mismatch", PRESS_STATUS_ERR);
-  }
 
   std::vector<wasmtime_val_t> argv(argc);
-  for (uint32_t i = 0; i < argc; ++i) argv[i] = press_to_wasm(args[i]);
+  for (uint32_t i = 0; i < argc; ++i)
+    argv[i] = press_to_wasm(args[i], wasm_valtype_kind(params->data[i]));
 
-  std::vector<wasmtime_val_t> results(n_results);
-  wasmtime_trap_t *trap = nullptr;
+  std::vector<wasmtime_val_t> out_vals(results->size);
+
+  wasm_trap_t *trap = nullptr;
   wasmtime_error_t *err =
-      wasmtime_func_call(store, &func, argv.data(), argc, results.data(), &n_results, &trap);
+      wasmtime_func_call(rt.context, &func, argv.data(), argc, out_vals.data(),
+                         out_vals.size(), &trap);
   if (trap) {
-    std::string text = "wasm trap: ";
-    if (trap->message) text += trap->message;
-    wasmtime_trap_delete(trap);
+    std::string text = "wasm trap: " + trap_text(trap);
     return fail(out, text.c_str(), PRESS_STATUS_THROW);
   }
   if (err) {
-    std::string text = "wasm call error: ";
-    if (err->message) text += err->message;
-    wasmtime_error_delete(err);
+    std::string text = "wasm call error: " + error_text(err);
     return fail(out, text.c_str(), PRESS_STATUS_ERR);
   }
 
-  if (n_results > 0) {
-    status = wasm_to_press(out, store, results[0]);
-  } else {
-    if (out) *out = press_tagged(PRESS_TAG_NULL, 0);
-  }
-  return status;
+  *out = out_vals.empty() ? press_tagged(PRESS_TAG_NULL, 0)
+                          : wasm_to_press(out_vals[0]);
+  return PRESS_STATUS_OK;
 }
 
 press_status press_shim_wasm_inc(const press_val *args, uint32_t argc,
@@ -233,7 +241,14 @@ press_status press_shim_wasm_add(const press_val *args, uint32_t argc,
 }
 press_status press_shim_wasm_concat(const press_val *args, uint32_t argc,
                                     press_val *out) {
-  return call_export("concat", args, argc, out);
+  if (argc != 2)
+    return fail(out, "concat() takes 2 args", PRESS_STATUS_ERR);
+  if (press_tag(args[0]) != PRESS_TAG_STR || press_tag(args[1]) != PRESS_TAG_STR)
+    return fail(out, "concat() expects strings", PRESS_STATUS_ERR);
+  std::string joined =
+      std::string(press_string_ptr(args[0])) + press_string_ptr(args[1]);
+  if (out) *out = press_string(strdup(joined.c_str()));
+  return PRESS_STATUS_OK;
 }
 press_status press_shim_wasm_raise(const press_val *args, uint32_t argc,
                                    press_val *out) {
@@ -248,7 +263,7 @@ press_status press_shim_wasm_release(const press_val *args, uint32_t argc,
   if (argc == 1 && press_tag(args[0]) == PRESS_TAG_FOREIGN) {
     uint64_t index = press_payload(args[0]);
     Runtime &rt = runtime();
-    if (index != 0 && index <= rt.handles.size() && rt.handles[index - 1].kind != WASMTIME_I32) {
+    if (index != 0 && index <= rt.handles.size()) {
       rt.handles[index - 1] = wasmtime_val_t{};
     }
   }
@@ -260,7 +275,7 @@ press_status press_shim_wasm_release(const press_val *args, uint32_t argc,
 
 extern "C" {
 
-press_status press_shim_wasm_init(void) { return PRESS_STATUS_OK; }
+press_status press_shim_wasm_init(void) { return ensure_runtime(nullptr); }
 
 void press_shim_wasm_fini(void) {
   // Process-lifetime engine (Part 5 decision): no teardown.

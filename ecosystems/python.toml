@@ -5,6 +5,12 @@ aliases = ["py", "py3"]
 manager = "pip"
 install = "pip3 install --target {sandbox}/python {lib}"
 tool = "python3 -m pip --version"
-backend = "engine"
+backend = "process"
 import_t = "import {lib}"
 shim = "libpress_shim_python.so"
+# A persistent `python3` child (see shims/python), so no CPython headers or
+# libpython are needed at build time: one runtime per process, no per-call
+# spawn (Part 9).
+shim_src = "shims/python/press_shim_python.cpp"
+shim_cxxflags = "-std=c++17 -O2 -fPIC -fvisibility=hidden"
+shim_ldflags = "-lstdc++"

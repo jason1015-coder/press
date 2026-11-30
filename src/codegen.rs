@@ -12,7 +12,7 @@ use inkwell::values::{
 use inkwell::AddressSpace;
 use inkwell::FloatPredicate;
 use inkwell::IntPredicate;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// A press value is one `i64`: an inline f64 when the quiet-NaN bits are clear,
 /// otherwise a tag in bits 48..51 plus a 48-bit payload. See `src/value.rs`.
@@ -45,10 +45,22 @@ pub struct Codegen<'ctx> {
     foreign_calls: GlobalValue<'ctx>,
     malloc_fn: FunctionValue<'ctx>,
     calloc_fn: FunctionValue<'ctx>,
+    free_fn: FunctionValue<'ctx>,
+    press_arr_free: FunctionValue<'ctx>,
     press_arr_alloc: FunctionValue<'ctx>,
     press_arr_len: FunctionValue<'ctx>,
     press_arr_get: FunctionValue<'ctx>,
     press_arr_set: FunctionValue<'ctx>,
+    /// `hash(value) -> number`: FNV-1a over string bytes or the value's bits.
+    press_hash: FunctionValue<'ctx>,
+    pthread_create: FunctionValue<'ctx>,
+    pthread_join: FunctionValue<'ctx>,
+    /// One trampoline per spawned press function, created on first `spawn`.
+    thread_thunks: HashMap<String, FunctionValue<'ctx>>,
+    /// Bodies of the top-level functions, used to reject thread targets that
+    /// would touch a process-global shim from a second thread.
+    function_bodies: HashMap<String, Expr>,
+    function_arity: HashMap<String, usize>,
     /// Per-callsite cache for resolved foreign functions (Part 6, step 1):
     /// maps `language#function` to a private global holding the last-seen
     /// dispatch key. Codegen threads it through `press_foreign` so repeated
@@ -60,6 +72,14 @@ pub struct Codegen<'ctx> {
     /// registers until they must cross an ABI boundary; everything else is a
     /// boxed `press_val`.
     named_values: HashMap<String, Repr<'ctx>>,
+    /// Entry-block slots for names assigned by `update`. `update` is mutable
+    /// state, so reads and writes go through memory; otherwise a loop header
+    /// would keep using the SSA value from before the loop and never see the
+    /// body's assignment.
+    mutable_slots: HashMap<String, PointerValue<'ctx>>,
+    /// Entry block of the function being compiled. Slot allocas go here so
+    /// they execute once per function call, not once per loop iteration.
+    entry_block: Option<BasicBlock<'ctx>>,
     /// Kinds inferred from call sites, so known-numeric parameters can skip
     /// tag checks on entry.
     param_kinds: HashMap<String, Vec<ReprKind>>,
@@ -176,6 +196,10 @@ impl<'ctx> Codegen<'ctx> {
         let malloc_fn = module.add_function("malloc", malloc_ty, None);
         let calloc_ty = i8_ptr.fn_type(&[i64.into(), i64.into()], false);
         let calloc_fn = module.add_function("calloc", calloc_ty, None);
+        let free_ty = void.fn_type(&[i8_ptr.into()], false);
+        let free_fn = module.add_function("free", free_ty, None);
+        let arr_free_ty = i64.fn_type(&[i64.into()], false);
+        let press_arr_free = module.add_function("press_arr_free", arr_free_ty, None);
         let arr_alloc_ty = i64.fn_type(&[i64.into()], false);
         let press_arr_alloc = module.add_function("press_arr_alloc", arr_alloc_ty, None);
         let arr_len_ty = i64.fn_type(&[i64.into()], false);
@@ -184,6 +208,16 @@ impl<'ctx> Codegen<'ctx> {
         let press_arr_get = module.add_function("press_arr_get", arr_get_ty, None);
         let arr_set_ty = i64.fn_type(&[i64.into(), i64.into(), i64.into()], false);
         let press_arr_set = module.add_function("press_arr_set", arr_set_ty, None);
+        let hash_ty = f64.fn_type(&[i64.into()], false);
+        let press_hash = module.add_function("press_hash", hash_ty, None);
+        // POSIX threads; `-pthread` is passed at link time.
+        let pthread_create_ty = i32.fn_type(
+            &[i8_ptr.into(), i8_ptr.into(), i8_ptr.into(), i8_ptr.into()],
+            false,
+        );
+        let pthread_create = module.add_function("pthread_create", pthread_create_ty, None);
+        let pthread_join_ty = i32.fn_type(&[i8_ptr.into(), i8_ptr.into()], false);
+        let pthread_join = module.add_function("pthread_join", pthread_join_ty, None);
 
         // Part 6 step 2: bake the registry's shim bindings into this module.
         // Each getter is extern_weak, so linking no shim object is valid.
@@ -252,14 +286,24 @@ impl<'ctx> Codegen<'ctx> {
             foreign_calls: calls_global,
             malloc_fn,
             calloc_fn,
+            free_fn,
+            press_arr_free,
+            pthread_create,
+            pthread_join,
+            thread_thunks: HashMap::new(),
+            function_bodies: HashMap::new(),
+            function_arity: HashMap::new(),
             press_arr_alloc,
             press_arr_len,
             press_arr_get,
             press_arr_set,
+            press_hash,
             foreign_cache: HashMap::new(),
             strings: HashMap::new(),
             functions: HashMap::new(),
             named_values: HashMap::new(),
+            mutable_slots: HashMap::new(),
+            entry_block: None,
             param_kinds: HashMap::new(),
             function_returns: HashMap::new(),
             numeric_functions: HashMap::new(),
@@ -269,6 +313,7 @@ impl<'ctx> Codegen<'ctx> {
         cg.build_press_retain_body();
         cg.build_press_release_body();
         cg.build_press_print_body();
+        cg.build_press_hash_body();
         cg.build_press_truthy_body();
         cg.build_press_steal_body();
         cg.build_press_shim_resolve_body(specs.len());
@@ -308,7 +353,13 @@ impl<'ctx> Codegen<'ctx> {
             | Expr::Import { .. }
             | Expr::Loop { .. } | Expr::Print(_) | Expr::ForeignCall { .. }
             | Expr::FunctionDef(..) => ReprKind::Boxed,
-            Expr::Variable(name) => env.get(name).copied().unwrap_or(ReprKind::Boxed),
+            Expr::Variable(name) => {
+                if self.mutable_slots.contains_key(name) {
+                    ReprKind::Boxed
+                } else {
+                    env.get(name).copied().unwrap_or(ReprKind::Boxed)
+                }
+            }
             Expr::BinaryOp { op, .. } => {
                 if Self::comparison_op(op).is_some() {
                     ReprKind::Bool
@@ -318,7 +369,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             Expr::FunctionCall(name, _) => match name.as_str() {
                 "len" => ReprKind::Num,
-                "arr" | "get" | "set" => ReprKind::Boxed,
+                "arr" | "get" | "set" | "free" | "spawn" | "join" => ReprKind::Boxed,
                 _ => self
                     .function_returns
                     .get(name)
@@ -336,6 +387,9 @@ impl<'ctx> Codegen<'ctx> {
                     inner.insert(b.name.clone(), kind);
                 }
                 self.infer_kind(body, &inner)
+            }
+            Expr::Try { body, handler } => {
+                Self::join_kinds(self.infer_kind(body, env), self.infer_kind(handler, env))
             }
             Expr::IfCond(_, then_b, else_b) => {
                 let t = self.infer_kind(then_b, env);
@@ -388,7 +442,11 @@ impl<'ctx> Codegen<'ctx> {
                     self.visit_calls(a, env, kinds);
                 }
                 // Native array builtins are not user functions; don't pollute param inference.
-                if matches!(name.as_str(), "arr" | "len" | "get" | "set") {
+                if matches!(
+                    name.as_str(),
+                    "arr" | "len" | "get" | "set" | "free" | "band" | "bor" | "bxor"
+                        | "bnot" | "shl" | "shr" | "hash" | "spawn" | "join"
+                ) {
                     return;
                 }
                 let arg_kinds: Vec<_> = args.iter().map(|a| self.infer_kind(a, env)).collect();
@@ -429,6 +487,12 @@ impl<'ctx> Codegen<'ctx> {
             Expr::Loop { condition, body } => {
                 self.visit_calls(condition, env, kinds);
                 self.visit_calls(body, env, kinds);
+            }
+            Expr::Try { body, handler } => {
+                self.visit_calls(body, env, kinds);
+                let mut inner = env.clone();
+                inner.insert("err".to_string(), ReprKind::Boxed);
+                self.visit_calls(handler, &mut inner, kinds);
             }
             Expr::Block(exprs) => {
                 for e in exprs {
@@ -698,6 +762,10 @@ impl<'ctx> Codegen<'ctx> {
                 .collect::<Result<_, _>>()
                 .map_err(|e| format!("resolve error: {}", e))?;
         }
+        for (name, params, body) in &fn_defs {
+            self.function_bodies.insert(name.clone(), body.clone());
+            self.function_arity.insert(name.clone(), params.len());
+        }
         self.param_kinds = self.infer_param_kinds(&fn_defs, &body_lines);
         for (name, params, body) in &fn_defs {
             let mut env = HashMap::new();
@@ -725,6 +793,7 @@ impl<'ctx> Codegen<'ctx> {
         let main = self.functions.get("main").unwrap().clone();
         let main_entry = self.ctx.append_basic_block(main.clone(), "entry");
         self.builder.position_at_end(main_entry);
+        self.entry_block = Some(main_entry);
         // Function bodies are emitted serially: inkwell's Context/Module are
         // not Sync, so per-function codegen cannot share them across threads.
         for (name, params, body) in &fn_defs {
@@ -752,6 +821,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder
             .build_return(Some(&self.i32.const_int(0, false).as_basic_value_enum()))
             .ok();
+        self.entry_block = None;
         Ok(())
     }
 
@@ -801,6 +871,9 @@ impl<'ctx> Codegen<'ctx> {
         let fv = self.functions.get(name).unwrap().clone();
         let entry = self.ctx.append_basic_block(fv, "entry");
         self.builder.position_at_end(entry);
+        // Slots are per-function SSA values; never reuse the caller's map.
+        let saved_entry = self.entry_block.replace(entry);
+        let saved_slots = std::mem::take(&mut self.mutable_slots);
         let numeric = self.numeric_functions.get(name).copied().unwrap_or(false);
         let saved_current = self.current_fn.replace(name.to_string());
         let mut saved: Vec<(String, Option<Repr<'ctx>>)> = Vec::new();
@@ -836,6 +909,8 @@ impl<'ctx> Codegen<'ctx> {
             .build_return(Some(&result))
             .map_err(|e| format!("return: {}", e))?;
         self.current_fn = saved_current;
+        self.mutable_slots = saved_slots;
+        self.entry_block = saved_entry;
         for (pname, prev) in saved {
             match prev {
                 Some(p) => {
@@ -852,23 +927,63 @@ impl<'ctx> Codegen<'ctx> {
     /// Compile an expression, keeping numeric values as raw `f64` registers
     /// until they must cross an ABI boundary. No retain/release or heap calls
     /// are emitted on the numeric path.
+    /// Allocate (once) or look up the entry-block slot backing `name`.
+    fn slot_for(&mut self, name: &str) -> Result<PointerValue<'ctx>, String> {
+        if let Some(slot) = self.mutable_slots.get(name).copied() {
+            return Ok(slot);
+        }
+        let entry = self
+            .entry_block
+            .ok_or_else(|| format!("update {} outside a function", name))?;
+        let saved = self.builder.get_insert_block();
+        match entry.get_first_instruction() {
+            Some(first) => self.builder.position_before(&first),
+            None => self.builder.position_at_end(entry),
+        }
+        let slot = self
+            .builder
+            .build_alloca(self.i64, "slot")
+            .map_err(|e| format!("alloca {}: {}", name, e))?;
+        if let Some(block) = saved {
+            self.builder.position_at_end(block);
+        }
+        self.mutable_slots.insert(name.to_string(), slot);
+        Ok(slot)
+    }
+
+    fn slot_load(&self, slot: PointerValue<'ctx>) -> Result<Repr<'ctx>, String> {
+        match self.builder.build_load(self.i64, slot, "slotval") {
+            Ok(BasicValueEnum::IntValue(v)) => Ok(Repr::Boxed(v)),
+            Ok(_) => Err("mutable slot is not an i64".into()),
+            Err(e) => Err(format!("slot load: {}", e)),
+        }
+    }
+
     fn compile_expr(&mut self, expr: &Expr) -> Result<Repr<'ctx>, String> {
         match expr {
             Expr::Number(n) => Ok(Repr::Num(self.f64.const_float(*n))),
             Expr::String(s) => Ok(Repr::Boxed(self.val_string(s))),
             Expr::Boolean(b) => Ok(Repr::Bool(self.i1.const_int(*b as u64, false))),
             Expr::Null => Ok(Repr::Boxed(self.tag_const(value::TAG_NULL, 0))),
-            Expr::Variable(name) => self
-                .named_values
-                .get(name)
-                .cloned()
-                .ok_or_else(|| format!("unknown variable: {}", name)),
+            Expr::Variable(name) => {
+                if let Some(slot) = self.mutable_slots.get(name).copied() {
+                    return self.slot_load(slot);
+                }
+                self.named_values
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown variable: {}", name))
+            }
             Expr::Let { bindings, body } => {
                 let null = Repr::Boxed(self.tag_const(value::TAG_NULL, 0));
                 let mut saved: Vec<(String, Option<Repr<'ctx>>)> = Vec::new();
+                // A `let` binding shadows mutable storage too, otherwise an
+                // update inside the let would write the outer variable.
+                let mut saved_slots: Vec<(String, Option<PointerValue<'ctx>>)> = Vec::new();
                 for b in bindings {
                     let prev = self.named_values.insert(b.name.clone(), null);
                     saved.push((b.name.clone(), prev));
+                    saved_slots.push((b.name.clone(), self.mutable_slots.remove(&b.name)));
                 }
                 for b in bindings.iter() {
                     let v = match &b.default {
@@ -885,6 +1000,16 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         None => {
                             self.named_values.remove(&name);
+                        }
+                    }
+                }
+                for (name, prev) in saved_slots {
+                    match prev {
+                        Some(slot) => {
+                            self.mutable_slots.insert(name, slot);
+                        }
+                        None => {
+                            self.mutable_slots.remove(&name);
                         }
                     }
                 }
@@ -976,7 +1101,90 @@ impl<'ctx> Codegen<'ctx> {
                     _ => unreachable!("if phi type mismatch"),
                 }
             }
+            Expr::Try { body, handler } => {
+                let b = self.compile_expr(body)?;
+                let b_boxed = self.as_boxed(b);
+                let is_err = self.is_tag(b_boxed, value::TAG_ERROR);
+                let func = self
+                    .builder
+                    .get_insert_block()
+                    .unwrap()
+                    .get_parent()
+                    .unwrap();
+                let catch_blk = self.ctx.append_basic_block(func.clone(), "catch");
+                let merge = self.ctx.append_basic_block(func, "trymerge");
+                self.builder
+                    .build_conditional_branch(is_err, catch_blk, merge)
+                    .map_err(|e| e.to_string())?;
+                let normal_end = self.builder.get_insert_block().unwrap();
+
+                self.builder.position_at_end(catch_blk);
+                // The error payload is already a C string; re-tag it so the
+                // handler sees a normal press string. No payload means the
+                // shim could not supply a message.
+                let payload = self.payload(b_boxed);
+                let msg_ptr = self
+                    .builder
+                    .build_int_to_ptr(payload, self.i8_ptr, "err_ptr")
+                    .map_err(|e| e.to_string())?;
+                let no_msg = self
+                    .builder
+                    .build_is_null(msg_ptr, "err_null")
+                    .map_err(|e| e.to_string())?;
+                let fallback = self.val_string("press error");
+                let tagged = self.val_tagged(value::TAG_STR, payload);
+                let err_val = self
+                    .builder
+                    .build_select(no_msg, fallback, tagged, "err_msg")
+                    .map_err(|e| e.to_string())?
+                    .into_int_value();
+                let prev = self
+                    .named_values
+                    .insert("err".to_string(), Repr::Boxed(err_val));
+                let h = self.compile_expr(handler)?;
+                let h_boxed = self.as_boxed(h);
+                self.builder
+                    .build_unconditional_branch(merge)
+                    .map_err(|e| e.to_string())?;
+                let catch_end = self.builder.get_insert_block().unwrap();
+                match prev {
+                    Some(p) => {
+                        self.named_values.insert("err".to_string(), p);
+                    }
+                    None => {
+                        self.named_values.remove("err");
+                    }
+                }
+
+                self.builder.position_at_end(merge);
+                let phi = self
+                    .builder
+                    .build_phi(self.i64, "tryphi")
+                    .map_err(|e| e.to_string())?;
+                phi.add_incoming(&[(&b_boxed, normal_end), (&h_boxed, catch_end)]);
+                Ok(Repr::Boxed(phi.as_basic_value().into_int_value()))
+            }
             Expr::Loop { condition, body } => {
+                // Names written anywhere in the loop must have storage before
+                // the first condition evaluation. Variables already updated
+                // outside the loop keep their slot and current value; a new
+                // one starts from its binding (or null).
+                let mut updated = BTreeSet::new();
+                collect_updates(condition, &mut updated);
+                collect_updates(body, &mut updated);
+                for name in &updated {
+                    if self.mutable_slots.contains_key(name) {
+                        continue;
+                    }
+                    let slot = self.slot_for(name)?;
+                    let init = match self.named_values.get(name).copied() {
+                        Some(r) => self.as_boxed(r),
+                        None => self.tag_const(value::TAG_NULL, 0),
+                    };
+                    self.builder
+                        .build_store(slot, init)
+                        .map_err(|e| format!("loop init {}: {}", name, e))?;
+                }
                 let func = self
                     .builder
                     .get_insert_block()
@@ -1013,8 +1221,12 @@ impl<'ctx> Codegen<'ctx> {
             }
             Expr::Update { name, value } => {
                 let v = self.compile_expr(value)?;
-                self.named_values.insert(name.clone(), v);
-                Ok(v)
+                let boxed = self.as_boxed(v);
+                let slot = self.slot_for(name)?;
+                self.builder
+                    .build_store(slot, boxed)
+                    .map_err(|e| format!("update {}: {}", name, e))?;
+                Ok(Repr::Boxed(boxed))
             }
             Expr::Print(e) => {
                 let repr = self.compile_expr(e)?;
@@ -1023,9 +1235,18 @@ impl<'ctx> Codegen<'ctx> {
                 Ok(Repr::Boxed(self.tag_const(value::TAG_NULL, 0)))
             }
             Expr::FunctionCall(name, args) => {
-                // Native array builtins (Part 4): lowered directly, no foreign call.
-                if matches!(name.as_str(), "arr" | "len" | "get" | "set") {
+                if matches!(name.as_str(), "spawn" | "join") {
+                    return self.compile_thread_builtin(name, args);
+                }
+                // Native array builtins are lowered directly, no foreign call.
+                if matches!(name.as_str(), "arr" | "len" | "get" | "set" | "free") {
                     return self.compile_array_builtin(name, args);
+                }
+                if matches!(
+                    name.as_str(),
+                    "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" | "hash"
+                ) {
+                    return self.compile_int_builtin(name, args);
                 }
                 let fv = self
                     .functions
@@ -1307,6 +1528,276 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    fn malloc_bytes(&mut self, n: u64) -> Result<PointerValue<'ctx>, String> {
+        let call = self
+            .builder
+            .build_call(
+                self.malloc_fn,
+                &[self.i64.const_int(n, false).into()],
+                "malloc",
+            )
+            .map_err(|e| e.to_string())?;
+        match call.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::PointerValue(p)) => Ok(p),
+            _ => Err("malloc did not return a pointer".into()),
+        }
+    }
+
+    /// Build (once) the C-ABI trampoline that a pthread runs: take the boxed
+    /// argument, call the target with the ABI it was declared with, free the
+    /// argument box, return null.
+    fn thread_thunk(&mut self, name: &str) -> Result<FunctionValue<'ctx>, String> {
+        if let Some(thunk) = self.thread_thunks.get(name).copied() {
+            return Ok(thunk);
+        }
+        let target = self
+            .functions
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("spawn(): unknown function `{}`", name))?;
+        let thunk_ty = self.i8_ptr.fn_type(&[self.i8_ptr.into()], false);
+        let thunk = self
+            .module
+            .add_function(&format!("press_thread_{}", name), thunk_ty, None);
+        let saved = self.builder.get_insert_block();
+        let entry = self.ctx.append_basic_block(thunk, "entry");
+        self.builder.position_at_end(entry);
+        let raw = match thunk.get_nth_param(0) {
+            Some(BasicValueEnum::PointerValue(p)) => p,
+            _ => return Err("thread thunk argument is not a pointer".into()),
+        };
+        let boxed = self
+            .builder
+            .build_load(self.i64, raw, "thread_arg")
+            .map_err(|e| e.to_string())?
+            .into_int_value();
+        if self.numeric_functions.get(name).copied().unwrap_or(false) {
+            let f = self
+                .builder
+                .build_bit_cast(boxed, self.f64, "thread_argf")
+                .map_err(|e| e.to_string())?
+                .into_float_value();
+            self.builder
+                .build_call(target, &[f.into()], "thread_call")
+                .map_err(|e| e.to_string())?;
+        } else {
+            self.builder
+                .build_call(target, &[boxed.into()], "thread_call")
+                .map_err(|e| e.to_string())?;
+        }
+        self.builder
+            .build_call(self.free_fn, &[raw.into()], "thread_free_arg")
+            .map_err(|e| e.to_string())?;
+        let null = self.i8_ptr.const_null();
+        self.builder
+            .build_return(Some(&null.as_basic_value_enum()))
+            .map_err(|e| e.to_string())?;
+        if let Some(block) = saved {
+            self.builder.position_at_end(block);
+        }
+        self.thread_thunks.insert(name.to_string(), thunk);
+        Ok(thunk)
+    }
+
+    /// `spawn(f, arg)` / `join(handle)`. Handles are `TAG_CELL` payloads that
+    /// own a small malloc block holding the `pthread_t`. State is shared by
+    /// passing an array; `join` is the synchronization point.
+    fn compile_thread_builtin(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Repr<'ctx>, String> {
+        match name {
+            "spawn" => {
+                if args.len() != 2 {
+                    return Err(format!("spawn() takes 2 args, got {}", args.len()));
+                }
+                let fname = match &args[0] {
+                    Expr::Variable(n) => n.clone(),
+                    _ => {
+                        return Err(
+                            "spawn() expects a press function name as its first argument".into()
+                        )
+                    }
+                };
+                if !self.functions.contains_key(&fname) {
+                    return Err(format!("spawn(): unknown function `{}`", fname));
+                }
+                if self.function_arity.get(&fname).copied().unwrap_or(0) != 1 {
+                    return Err("spawn(): target must take exactly one argument".into());
+                }
+                if let Some(body) = self.function_bodies.get(&fname).cloned() {
+                    if expr_has_foreign(&body, &self.function_bodies, &mut BTreeSet::new()) {
+                        return Err(format!(
+                            "spawn(): `{}` reaches a foreign call; shims are process-global and not thread-safe",
+                            fname
+                        ));
+                    }
+                }
+                let r = self.compile_expr(&args[1])?;
+                let boxed = self.as_boxed(r);
+                let arg_ptr = self.malloc_bytes(8)?;
+                self.builder
+                    .build_store(arg_ptr, boxed)
+                    .map_err(|e| e.to_string())?;
+                // 64 bytes is comfortably larger than pthread_t on every
+                // supported host.
+                let out_ptr = self.malloc_bytes(64)?;
+                let thunk = self.thread_thunk(&fname)?;
+                let thunk_ptr = thunk.as_global_value().as_pointer_value();
+                let null = self.i8_ptr.const_null();
+                self.builder
+                    .build_call(
+                        self.pthread_create,
+                        &[
+                            out_ptr.into(),
+                            null.into(),
+                            thunk_ptr.into(),
+                            arg_ptr.into(),
+                        ],
+                        "pthread_create",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let bits = self
+                    .builder
+                    .build_ptr_to_int(out_ptr, self.i64, "thread_bits")
+                    .map_err(|e| e.to_string())?;
+                Ok(Repr::Boxed(self.val_tagged(value::TAG_CELL, bits)))
+            }
+            "join" => {
+                if args.len() != 1 {
+                    return Err(format!("join() takes 1 arg, got {}", args.len()));
+                }
+                let r = self.compile_expr(&args[0])?;
+                let handle = self.as_boxed(r);
+                let func = self
+                    .builder
+                    .get_insert_block()
+                    .unwrap()
+                    .get_parent()
+                    .unwrap();
+                let join_blk = self.ctx.append_basic_block(func.clone(), "thread_join");
+                let done = self.ctx.append_basic_block(func, "thread_done");
+                let is_thread = self.is_tag(handle, value::TAG_CELL);
+                self.builder
+                    .build_conditional_branch(is_thread, join_blk, done)
+                    .map_err(|e| e.to_string())?;
+                self.builder.position_at_end(join_blk);
+                let p = self.payload_ptr(handle);
+                // pthread_join takes the pthread_t by value while
+                // pthread_create takes a pointer to it; both are one machine
+                // word on every supported host, so load the stored value and
+                // pass its bits through the pointer-typed parameter.
+                let tid = self
+                    .builder
+                    .build_load(self.i64, p, "thread_tid")
+                    .map_err(|e| e.to_string())?
+                    .into_int_value();
+                let tid_ptr = self
+                    .builder
+                    .build_int_to_ptr(tid, self.i8_ptr, "thread_tid_ptr")
+                    .map_err(|e| e.to_string())?;
+                let null = self.i8_ptr.const_null();
+                self.builder
+                    .build_call(
+                        self.pthread_join,
+                        &[tid_ptr.into(), null.into()],
+                        "pthread_join",
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.builder
+                    .build_call(self.free_fn, &[p.into()], "thread_free")
+                    .map_err(|e| e.to_string())?;
+                self.builder
+                    .build_unconditional_branch(done)
+                    .map_err(|e| e.to_string())?;
+                self.builder.position_at_end(done);
+                Ok(Repr::Boxed(self.tag_const(value::TAG_NULL, 0)))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Integer/bits builtins. press still has one numeric type (`f64`), so
+    /// these truncate to `i64`, operate, and convert back; values beyond
+    /// 2^53 are not exact. `hash` returns 53 bits so the result is exact.
+    fn compile_int_builtin(&mut self, name: &str, args: &[Expr]) -> Result<Repr<'ctx>, String> {
+        let arity = match name {
+            "bnot" | "hash" => 1,
+            _ => 2,
+        };
+        if args.len() != arity {
+            return Err(format!(
+                "{}() takes {} arg(s), got {}",
+                name,
+                arity,
+                args.len()
+            ));
+        }
+        if name == "hash" {
+            let r = self.compile_expr(&args[0])?;
+            let v = self.as_boxed(r);
+            let call = self
+                .builder
+                .build_call(self.press_hash, &[v.into()], "hash")
+                .map_err(|e| e.to_string())?;
+            return match call.try_as_basic_value() {
+                ValueKind::Basic(BasicValueEnum::FloatValue(f)) => Ok(Repr::Num(f)),
+                _ => Err("press_hash did not return a number".into()),
+            };
+        }
+        let mut ints = Vec::with_capacity(args.len());
+        for a in args {
+            let r = self.compile_expr(a)?;
+            let f = self.as_num(r);
+            ints.push(
+                self.builder
+                    .build_float_to_signed_int(f, self.i64, "toint")
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        let result = match name {
+            "band" => self
+                .builder
+                .build_and(ints[0], ints[1], "band")
+                .map_err(|e| e.to_string())?,
+            "bor" => self
+                .builder
+                .build_or(ints[0], ints[1], "bor")
+                .map_err(|e| e.to_string())?,
+            "bxor" => self
+                .builder
+                .build_xor(ints[0], ints[1], "bxor")
+                .map_err(|e| e.to_string())?,
+            "bnot" => self
+                .builder
+                .build_not(ints[0], "bnot")
+                .map_err(|e| e.to_string())?,
+            "shl" | "shr" => {
+                // LLVM treats a shift >= bit width as poison; keep it in range.
+                let n = self
+                    .builder
+                    .build_and(ints[1], self.i64.const_int(63, false), "shift_mask")
+                    .map_err(|e| e.to_string())?;
+                if name == "shl" {
+                    self.builder
+                        .build_left_shift(ints[0], n, "shl")
+                        .map_err(|e| e.to_string())?
+                } else {
+                    self.builder
+                        .build_right_shift(ints[0], n, true, "shr")
+                        .map_err(|e| e.to_string())?
+                }
+            }
+            _ => unreachable!(),
+        };
+        Ok(Repr::Num(
+            self.builder
+                .build_signed_int_to_float(result, self.f64, "fromint")
+                .map_err(|e| e.to_string())?,
+        ))
+    }
+
     fn compile_array_builtin(&mut self, name: &str, args: &[Expr]) -> Result<Repr<'ctx>, String> {
         match name {
             "arr" => {
@@ -1356,6 +1847,31 @@ impl<'ctx> Codegen<'ctx> {
                 match call.try_as_basic_value() {
                     ValueKind::Basic(BasicValueEnum::IntValue(v)) => Ok(Repr::Boxed(v)),
                     _ => Err("press_arr_get did not return a press_val".into()),
+                }
+            }
+            "free" => {
+                if args.len() != 1 {
+                    return Err(format!("free() takes 1 arg, got {}", args.len()));
+                }
+                let r0 = self.compile_expr(&args[0])?;
+                let a = self.as_boxed(r0);
+                // Emit the helper only for programs that call `free`; an
+                // unconditional body would put `free` into every binary and
+                // make the heap-free arithmetic IR assertion meaningless.
+                if self.press_arr_free.count_basic_blocks() == 0 {
+                    let saved = self.builder.get_insert_block();
+                    self.build_press_arr_free_body();
+                    if let Some(block) = saved {
+                        self.builder.position_at_end(block);
+                    }
+                }
+                let call = self
+                    .builder
+                    .build_call(self.press_arr_free, &[a.into()], "arr_free")
+                    .map_err(|e| e.to_string())?;
+                match call.try_as_basic_value() {
+                    ValueKind::Basic(BasicValueEnum::IntValue(v)) => Ok(Repr::Boxed(v)),
+                    _ => Err("press_arr_free did not return a press_val".into()),
                 }
             }
             "set" => {
@@ -2349,6 +2865,179 @@ impl<'ctx> Codegen<'ctx> {
             .unwrap();
     }
 
+    /// Release an array's native block. The handle is passed by value, so it
+    /// cannot be nulled in the caller; using it after `free` is a use-after-
+    /// free, exactly like C. Non-array values are ignored.
+    fn build_press_arr_free_body(&self) {
+        let f = self.press_arr_free;
+        let entry = self.ctx.append_basic_block(f, "arrfree_entry");
+        let free_blk = self.ctx.append_basic_block(f, "arrfree_do");
+        let do_free = self.ctx.append_basic_block(f, "arrfree_call");
+        let done = self.ctx.append_basic_block(f, "arrfree_done");
+
+        self.builder.position_at_end(entry);
+        let arg = match f.get_nth_param(0) {
+            Some(BasicValueEnum::IntValue(v)) => v,
+            _ => unreachable!("press_arr_free argument is not i64"),
+        };
+        let is_arr = self.is_tag(arg, value::TAG_ARRAY);
+        self.builder
+            .build_conditional_branch(is_arr, free_blk, done)
+            .unwrap();
+
+        self.builder.position_at_end(free_blk);
+        let p = self.payload_ptr(arg);
+        let is_null = self.builder.build_is_null(p, "arrfree_null").unwrap();
+        self.builder
+            .build_conditional_branch(is_null, done, do_free)
+            .unwrap();
+
+        self.builder.position_at_end(do_free);
+        self.builder
+            .build_call(self.free_fn, &[p.into()], "arrfree")
+            .unwrap();
+        self.builder.build_unconditional_branch(done).unwrap();
+
+        self.builder.position_at_end(done);
+        self.builder
+            .build_return(Some(&self.tag_const(value::TAG_NULL, 0)))
+            .unwrap();
+    }
+
+    /// `press_hash(press_val) -> f64`. Strings hash their bytes (FNV-1a,
+    /// stopping at NUL); every other value hashes its 64-bit representation.
+    /// The result is masked to 53 bits so it round-trips exactly as a double.
+    fn build_press_hash_body(&self) {
+        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01B3;
+        const MASK53: u64 = 0x001F_FFFF_FFFF_FFFF;
+
+        let f = self.press_hash;
+        let entry = self.ctx.append_basic_block(f, "hash_entry");
+        let bits_blk = self.ctx.append_basic_block(f, "hash_bits");
+        let str_blk = self.ctx.append_basic_block(f, "hash_str");
+        let str_hdr = self.ctx.append_basic_block(f, "hash_str_hdr");
+        let str_body = self.ctx.append_basic_block(f, "hash_str_body");
+        let str_end = self.ctx.append_basic_block(f, "hash_str_end");
+        let merge = self.ctx.append_basic_block(f, "hash_merge");
+
+        self.builder.position_at_end(entry);
+        let arg = match f.get_nth_param(0) {
+            Some(BasicValueEnum::IntValue(v)) => v,
+            _ => unreachable!("press_hash argument is not i64"),
+        };
+        let is_str = self.is_tag(arg, value::TAG_STR);
+        self.builder
+            .build_conditional_branch(is_str, str_blk, bits_blk)
+            .unwrap();
+
+        // Non-string values: FNV-1a over the value's eight bytes.
+        self.builder.position_at_end(bits_blk);
+        let mut h = self.i64.const_int(OFFSET, false);
+        for i in 0..8 {
+            let shifted = if i == 0 {
+                arg
+            } else {
+                self.builder
+                    .build_right_shift(arg, self.i64.const_int(i * 8, false), false, "hash_sh")
+                    .unwrap()
+            };
+            let byte = self
+                .builder
+                .build_and(shifted, self.i64.const_int(0xFF, false), "hash_byte")
+                .unwrap();
+            let x = self.builder.build_xor(h, byte, "hash_x").unwrap();
+            h = self
+                .builder
+                .build_int_mul(x, self.i64.const_int(PRIME, false), "hash_mul")
+                .unwrap();
+        }
+        self.builder.build_unconditional_branch(merge).unwrap();
+        let bits_end = self.builder.get_insert_block().unwrap();
+
+        // Strings: walk the NUL-terminated bytes.
+        self.builder.position_at_end(str_blk);
+        let h_slot = self.builder.build_alloca(self.i64, "hash_h").unwrap();
+        let p_slot = self.builder.build_alloca(self.i8_ptr, "hash_p").unwrap();
+        self.builder
+            .build_store(h_slot, self.i64.const_int(OFFSET, false))
+            .unwrap();
+        self.builder.build_store(p_slot, self.payload_ptr(arg)).unwrap();
+        self.builder.build_unconditional_branch(str_hdr).unwrap();
+
+        self.builder.position_at_end(str_hdr);
+        let hv = self
+            .builder
+            .build_load(self.i64, h_slot, "hash_hv")
+            .unwrap()
+            .into_int_value();
+        let pv = self
+            .builder
+            .build_load(self.i8_ptr, p_slot, "hash_pv")
+            .unwrap()
+            .into_pointer_value();
+        let byte = self
+            .builder
+            .build_load(self.i8, pv, "hash_c")
+            .unwrap()
+            .into_int_value();
+        let done = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                byte,
+                self.i8.const_int(0, false),
+                "hash_done",
+            )
+            .unwrap();
+        self.builder
+            .build_conditional_branch(done, str_end, str_body)
+            .unwrap();
+
+        self.builder.position_at_end(str_body);
+        let byte64 = self.builder.build_int_z_extend(byte, self.i64, "hash_c64").unwrap();
+        let x = self.builder.build_xor(hv, byte64, "hash_sx").unwrap();
+        let h2 = self
+            .builder
+            .build_int_mul(x, self.i64.const_int(PRIME, false), "hash_smul")
+            .unwrap();
+        let pbits = self
+            .builder
+            .build_ptr_to_int(pv, self.i64, "hash_pint")
+            .unwrap();
+        let pbits = self
+            .builder
+            .build_int_add(pbits, self.i64.const_int(1, false), "hash_pnext")
+            .unwrap();
+        let next = self.builder.build_int_to_ptr(pbits, self.i8_ptr, "hash_pn").unwrap();
+        self.builder.build_store(h_slot, h2).unwrap();
+        self.builder.build_store(p_slot, next).unwrap();
+        self.builder.build_unconditional_branch(str_hdr).unwrap();
+
+        self.builder.position_at_end(str_end);
+        let hs = self
+            .builder
+            .build_load(self.i64, h_slot, "hash_hs")
+            .unwrap()
+            .into_int_value();
+        self.builder.build_unconditional_branch(merge).unwrap();
+        let str_end_blk = self.builder.get_insert_block().unwrap();
+
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.i64, "hash_phi").unwrap();
+        phi.add_incoming(&[(&h, bits_end), (&hs, str_end_blk)]);
+        let hash = phi.as_basic_value().into_int_value();
+        let masked = self
+            .builder
+            .build_and(hash, self.i64.const_int(MASK53, false), "hash_mask")
+            .unwrap();
+        let out = self
+            .builder
+            .build_unsigned_int_to_float(masked, self.f64, "hash_f")
+            .unwrap();
+        self.builder.build_return(Some(&out)).unwrap();
+    }
+
     fn emit_printf(&self, fmt: &str) {
         let s = self
             .builder
@@ -2357,5 +3046,132 @@ impl<'ctx> Codegen<'ctx> {
         self.builder
             .build_call(self.printf, &[s.as_pointer_value().into()], "pf")
             .unwrap();
+    }
+}
+
+/// True when `expr` reaches a foreign call, directly or through a press
+/// function. Thread targets use this because shims keep process-global state.
+fn expr_has_foreign(
+    expr: &Expr,
+    bodies: &HashMap<String, Expr>,
+    seen: &mut BTreeSet<String>,
+) -> bool {
+    match expr {
+        Expr::ForeignCall { .. } => true,
+        Expr::FunctionCall(name, args) => {
+            if let Some(body) = bodies.get(name) {
+                if seen.insert(name.clone()) && expr_has_foreign(body, bodies, seen) {
+                    return true;
+                }
+            }
+            args.iter().any(|a| expr_has_foreign(a, bodies, seen))
+        }
+        Expr::Update { value, .. }
+        | Expr::Print(value)
+        | Expr::Neg(value)
+        | Expr::Return(value) => expr_has_foreign(value, bodies, seen),
+        Expr::Let { bindings, body } => {
+            bindings
+                .iter()
+                .filter_map(|b| b.default.as_ref())
+                .any(|d| expr_has_foreign(d, bodies, seen))
+                || expr_has_foreign(body, bodies, seen)
+        }
+        Expr::IfCond(c, t, e) => {
+            expr_has_foreign(c, bodies, seen)
+                || expr_has_foreign(t, bodies, seen)
+                || e.as_ref()
+                    .is_some_and(|e| expr_has_foreign(e, bodies, seen))
+        }
+        Expr::Loop { condition, body } => {
+            expr_has_foreign(condition, bodies, seen)
+                || expr_has_foreign(body, bodies, seen)
+        }
+        Expr::Try { body, handler } => {
+            expr_has_foreign(body, bodies, seen) || expr_has_foreign(handler, bodies, seen)
+        }
+        Expr::Block(exprs) => exprs.iter().any(|e| expr_has_foreign(e, bodies, seen)),
+        Expr::BinaryOp { left, right, .. } => {
+            expr_has_foreign(left, bodies, seen) || expr_has_foreign(right, bodies, seen)
+        }
+        Expr::FunctionDef(_, _, body) => expr_has_foreign(body, bodies, seen),
+        Expr::Import { functions, .. } => functions
+            .values()
+            .any(|f| expr_has_foreign(&f.body, bodies, seen)),
+        Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Boolean(_)
+        | Expr::Null
+        | Expr::Variable(_)
+        | Expr::Steal { .. }
+        | Expr::Use { .. } => false,
+    }
+}
+
+/// Collect every name assigned by `update` in an expression tree. A loop
+/// needs this before compiling its condition: each name gets one slot that
+/// the condition and body both read and write.
+fn collect_updates(expr: &Expr, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Update { name, value } => {
+            out.insert(name.clone());
+            collect_updates(value, out);
+        }
+        Expr::Let { bindings, body } => {
+            for b in bindings {
+                if let Some(d) = &b.default {
+                    collect_updates(d, out);
+                }
+            }
+            collect_updates(body, out);
+        }
+        Expr::FunctionDef(_, _, body) => collect_updates(body, out),
+        Expr::FunctionCall(_, args) => {
+            for a in args {
+                collect_updates(a, out);
+            }
+        }
+        Expr::ForeignCall { args, .. } => {
+            for a in args {
+                collect_updates(a, out);
+            }
+        }
+        Expr::IfCond(c, t, e) => {
+            collect_updates(c, out);
+            collect_updates(t, out);
+            if let Some(e) = e {
+                collect_updates(e, out);
+            }
+        }
+        Expr::Loop { condition, body } => {
+            collect_updates(condition, out);
+            collect_updates(body, out);
+        }
+        Expr::Try { body, handler } => {
+            collect_updates(body, out);
+            collect_updates(handler, out);
+        }
+        Expr::Block(exprs) => {
+            for e in exprs {
+                collect_updates(e, out);
+            }
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            collect_updates(left, out);
+            collect_updates(right, out);
+        }
+        Expr::Print(e) | Expr::Neg(e) | Expr::Return(e) => collect_updates(e, out),
+        Expr::Import { functions, .. } => {
+            for f in functions.values() {
+                collect_updates(&f.body, out);
+            }
+        }
+        Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Boolean(_)
+        | Expr::Null
+        | Expr::Variable(_)
+        | Expr::Steal { .. }
+        | Expr::Use { .. } => {}
     }
 }
