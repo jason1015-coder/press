@@ -21,6 +21,9 @@
 /tmp_bench_work/
 /bench_cross_*/
 
+# Scratch verification toolchains (downloaded JDK/Ruby/wasmtime roots)
+/tmp_verify/
+
 # OS files
 .DS_Store
 Thumbs.db
