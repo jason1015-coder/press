@@ -1037,10 +1037,7 @@ impl<'ctx> Codegen<'ctx> {
                     .get_parent()
                     .unwrap();
                 let then_blk = self.ctx.append_basic_block(func.clone(), "then");
-                let else_blk = else_b
-                    .as_ref()
-                    .map(|_| self.ctx.append_basic_block(func.clone(), "else"))
-                    .unwrap_or_else(|| then_blk);
+                let else_blk = self.ctx.append_basic_block(func.clone(), "else");
                 let merge = self.ctx.append_basic_block(func, "ifmerge");
                 self.builder
                     .build_conditional_branch(c, then_blk, else_blk)
@@ -1060,27 +1057,32 @@ impl<'ctx> Codegen<'ctx> {
                 // actually branches to `merge`, not the arm entry block.
                 let then_end = self.builder.get_insert_block().unwrap();
                 self.builder.position_at_end(else_blk);
-                let ev = if let Some(fb) = else_b.as_ref() {
-                    let fb_repr = self.compile_expr(fb)?;
-                    let v = match common {
-                        ReprKind::Num => self.as_num(fb_repr).as_basic_value_enum(),
-                        ReprKind::Bool => self.as_bool(fb_repr).as_basic_value_enum(),
-                        ReprKind::Boxed => self.as_boxed(fb_repr).as_basic_value_enum(),
-                    };
-                    self.builder
-                        .build_unconditional_branch(merge)
-                        .map_err(|e| e.to_string())?;
-                    v
-                } else {
-                    let v = match common {
-                        ReprKind::Bool => self.i1.const_int(0, false).as_basic_value_enum(),
-                        ReprKind::Num => self.f64.const_float(0.0).as_basic_value_enum(),
-                        ReprKind::Boxed => self.tag_const(value::TAG_NULL, 0).as_basic_value_enum(),
-                    };
-                    self.builder
-                        .build_unconditional_branch(merge)
-                        .map_err(|e| e.to_string())?;
-                    v
+                // A missing `else` still gets its own block so the null result is
+                // materialized there instead of after the then-branch terminator.
+                let ev = match else_b.as_ref() {
+                    Some(fb) => {
+                        let fb_repr = self.compile_expr(fb)?;
+                        let v = match common {
+                            ReprKind::Num => self.as_num(fb_repr).as_basic_value_enum(),
+                            ReprKind::Bool => self.as_bool(fb_repr).as_basic_value_enum(),
+                            ReprKind::Boxed => self.as_boxed(fb_repr).as_basic_value_enum(),
+                        };
+                        self.builder
+                            .build_unconditional_branch(merge)
+                            .map_err(|e| e.to_string())?;
+                        v
+                    }
+                    None => {
+                        let v = match common {
+                            ReprKind::Bool => self.i1.const_int(0, false).as_basic_value_enum(),
+                            ReprKind::Num => self.f64.const_float(0.0).as_basic_value_enum(),
+                            ReprKind::Boxed => self.tag_const(value::TAG_NULL, 0).as_basic_value_enum(),
+                        };
+                        self.builder
+                            .build_unconditional_branch(merge)
+                            .map_err(|e| e.to_string())?;
+                        v
+                    }
                 };
                 let else_end = self.builder.get_insert_block().unwrap();
                 self.builder.position_at_end(merge);

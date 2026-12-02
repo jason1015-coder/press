@@ -1,9 +1,15 @@
 name: Build press example (pong)
 
-# press builds against LLVM 21 (`inkwell`/`llvm-sys` pin the 21.1 API), so every
-# job installs LLVM 21 *before* `cargo build` and points LLVM_SYS_211_PREFIX at
-# it. The variable is read by llvm-sys' own build script, so it has to be set in
-# the job environment rather than in build.rs.
+# Two stages: the `compiler-rho` job calls build-compiler-rho.yml to produce the
+# presslang + rho binaries, and `build-example` then downloads those binaries and
+# uses the freshly built `rho` to compile the example game. Nothing here rebuilds
+# the compiler a second time.
+#
+# press links against LLVM 21 (`inkwell`/`llvm-sys` pin the 21.1 API), so LLVM 21
+# is still installed in the example job: `rho build` shells out to `llc` and a
+# `gcc`-style driver to turn the emitted IR plus the generated `press_rt.c` into
+# an executable. LLVM_SYS_211_PREFIX is only needed while compiling press itself,
+# so it is not set here.
 #
 # Windows is not in the matrix yet: `rho build` runs install commands through
 # `sh` and links the generated assembly with a `gcc`-style driver, and Windows
@@ -14,7 +20,7 @@ on:
     branches: [main, master]
     paths:
       - 'example/**'
-      - '.github/workflows/build-example.yml'
+      - '.github/workflows/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'src/**'
@@ -24,7 +30,7 @@ on:
     branches: [main, master]
     paths:
       - 'example/**'
-      - '.github/workflows/build-example.yml'
+      - '.github/workflows/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'src/**'
@@ -33,8 +39,15 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Stage 1: build presslang + rho and upload them as `press-binaries-<os>`.
+  compiler-rho:
+    name: Build compiler + rho
+    uses: ./.github/workflows/build-compiler-rho.yml
+
+  # Stage 2: use that rho to compile the example game.
   build-example:
     name: Build example on ${{ matrix.os }}
+    needs: compiler-rho
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -44,53 +57,67 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install LLVM 21 (Linux)
+      - name: Install LLVM 21 tools (Linux)
         if: runner.os == 'Linux'
         run: |
           wget -q https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
           sudo ./llvm.sh 21
           sudo apt-get install -y llvm-21-dev libpolly-21-dev zlib1g-dev libffi-dev libxml2-dev
-          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
 
-      - name: Install LLVM 21 (macOS)
+      - name: Install LLVM 21 tools (macOS)
         if: runner.os == 'macOS'
         run: |
           brew install llvm@21
           llvm_prefix="$(brew --prefix llvm@21)"
-          echo "LLVM_SYS_211_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
           echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
 
-      - name: Cache cargo build
-        uses: actions/cache@v4
+      - name: Download compiler + rho
+        uses: actions/download-artifact@v4
         with:
-          path: target
-          key: cargo-build-example-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
+          name: press-binaries-${{ matrix.os }}
+          path: target/release
 
-      - name: Build release binaries
-        run: cargo build --release --quiet
-
+      # Uploaded artifacts do not keep the executable bit.
       - name: Verify press toolchain
         run: |
+          chmod +x target/release/presslang target/release/rho
           ls -la target/release/presslang target/release/rho
           target/release/rho help
 
-      - name: Install Python and pygame
-        run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install pygame
+      # The example declares `steal( pygame @ python )`, so `rho build` installs
+      # pygame into `example/pressCACHE/python` with `pip install --target`.
+      # 3.12 is pinned because pygame ships wheels for it; the runners' default
+      # Python (3.14 on Ubuntu 26.04, Homebrew's PEP 668 Python on macOS) is not
+      # covered by a pygame wheel.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check Python toolchain
+        run: python3 -m pip --version
 
       - name: Build the press Pong example
         working-directory: example
         run: ../target/release/rho build
 
-      - name: Run the press Pong example
+      # The game needs a display and a player, so CI runs it headless: SDL's dummy
+      # driver keeps the window calls working and PRESS_PONG_LIMIT_MS ends the
+      # press loop after half a second.
+      - name: Run the press Pong example (headless)
         working-directory: example
+        env:
+          SDL_VIDEODRIVER: dummy
+          PRESS_PONG_LIMIT_MS: '500'
         run: ./press
+
+      - name: Upload the press Pong example
+        uses: actions/upload-artifact@v4
+        with:
+          name: press-pong-${{ matrix.os }}
+          path: example/press
+          retention-days: 7
 
       - name: Show build artifacts
         if: always()
