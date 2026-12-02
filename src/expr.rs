@@ -121,7 +121,6 @@ pub enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
-    Print(Box<Expr>),
     Update {
         name: String,
         value: Box<Expr>,
@@ -236,7 +235,6 @@ pub fn expr_to_string(expr: &Expr) -> String {
                 expr_to_string(right)
             )
         }
-        Expr::Print(e) => format!("print({})", expr_to_string(e)),
         Expr::Update { name, value } => format!("update {} = {}", name, expr_to_string(value)),
         Expr::Import { module, .. } => format!("import({})", module),
         Expr::Return(e) => format!("return({})", expr_to_string(e)),

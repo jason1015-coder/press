@@ -137,7 +137,7 @@ fn collect_bindings(expr: &Expr, scope: &mut Scope) {
                 collect_bindings(a, scope);
             }
         }
-        Expr::Print(e) | Expr::Neg(e) | Expr::Return(e) => collect_bindings(e, scope),
+        Expr::Neg(e) | Expr::Return(e) => collect_bindings(e, scope),
         Expr::BinaryOp { left, right, .. } => {
             collect_bindings(left, scope);
             collect_bindings(right, scope);
@@ -349,7 +349,6 @@ pub fn rewrite_expr(
             name,
             value: Box::new(rewrite_expr(*value, scope, press_names)?),
         }),
-        Expr::Print(e) => Ok(Expr::Print(Box::new(rewrite_expr(*e, scope, press_names)?))),
         Expr::Return(e) => Ok(Expr::Return(Box::new(rewrite_expr(*e, scope, press_names)?))),
         Expr::BinaryOp { op, left, right } => Ok(Expr::BinaryOp {
             op,

@@ -35,7 +35,6 @@ pub struct Codegen<'ctx> {
     press_truthy: FunctionValue<'ctx>,
     press_steal: FunctionValue<'ctx>,
     press_foreign: FunctionValue<'ctx>,
-    press_println: FunctionValue<'ctx>,
     press_foreign_count: FunctionValue<'ctx>,
     /// Compile-time table of `{language, getter}` shim bindings. Getter
     /// declarations are `extern_weak`, so binaries with no shim linked simply
@@ -189,8 +188,6 @@ impl<'ctx> Codegen<'ctx> {
         calls_global.set_initializer(&i64.const_int(0, false));
         let count_ty = i64.fn_type(&[], false);
         let press_foreign_count = module.add_function("press_foreign_count", count_ty, None);
-        let println_ty = void.fn_type(&[i64.into()], false);
-        let press_println = module.add_function("press_println", println_ty, None);
         // Heap helpers for native arrays (Part 4). Layout: [len:i64][data: press_val * len].
         let malloc_ty = i8_ptr.fn_type(&[i64.into()], false);
         let malloc_fn = module.add_function("malloc", malloc_ty, None);
@@ -279,7 +276,6 @@ impl<'ctx> Codegen<'ctx> {
             press_truthy,
             press_steal,
             press_foreign,
-            press_println,
             press_foreign_count,
             shim_table,
             shim_resolve,
@@ -318,7 +314,6 @@ impl<'ctx> Codegen<'ctx> {
         cg.build_press_steal_body();
         cg.build_press_shim_resolve_body(specs.len());
         cg.build_press_foreign_body();
-        cg.build_press_println_body();
         cg.build_press_foreign_count_body();
         cg.build_press_arr_alloc_body();
         cg.build_press_arr_len_body();
@@ -351,7 +346,7 @@ impl<'ctx> Codegen<'ctx> {
             Expr::Boolean(_) => ReprKind::Bool,
             Expr::String(_) | Expr::Null | Expr::Steal { .. } | Expr::Use { .. }
             | Expr::Import { .. }
-            | Expr::Loop { .. } | Expr::Print(_) | Expr::ForeignCall { .. }
+            | Expr::Loop { .. } | Expr::ForeignCall { .. }
             | Expr::FunctionDef(..) => ReprKind::Boxed,
             Expr::Variable(name) => {
                 if self.mutable_slots.contains_key(name) {
@@ -472,7 +467,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 self.visit_calls(body, &mut inner, kinds);
             }
-            Expr::Neg(e) | Expr::Print(e) | Expr::Return(e) => self.visit_calls(e, env, kinds),
+            Expr::Neg(e) | Expr::Return(e) => self.visit_calls(e, env, kinds),
             Expr::BinaryOp { left, right, .. } => {
                 self.visit_calls(left, env, kinds);
                 self.visit_calls(right, env, kinds);
@@ -801,19 +796,15 @@ impl<'ctx> Codegen<'ctx> {
         }
         self.builder.position_at_end(main_entry);
         if !body_lines.is_empty() {
+            // The program's final value is its only implicit output; all other
+            // output comes from stolen languages.
             let mut last = None;
-            let mut last_was_print = false;
-            for (i, expr) in body_lines.iter().enumerate() {
-                last_was_print = matches!(expr, Expr::Print(_));
-                let v = self.compile_expr(expr)?;
-                let _ = i;
-                last = Some(v);
+            for expr in body_lines.iter() {
+                last = Some(self.compile_expr(expr)?);
             }
             let last = last.unwrap();
-            if !last_was_print {
-                let v = self.as_boxed(last);
-                self.call_press_print(v);
-            }
+            let v = self.as_boxed(last);
+            self.call_press_print(v);
         }
         let mainexit = self.ctx.append_basic_block(main.clone(), "mainexit");
         self.builder.build_unconditional_branch(mainexit).unwrap();
@@ -1230,12 +1221,6 @@ impl<'ctx> Codegen<'ctx> {
                     .map_err(|e| format!("update {}: {}", name, e))?;
                 Ok(Repr::Boxed(boxed))
             }
-            Expr::Print(e) => {
-                let repr = self.compile_expr(e)?;
-                let v = self.as_boxed(repr);
-                self.call_press_println(v);
-                Ok(Repr::Boxed(self.tag_const(value::TAG_NULL, 0)))
-            }
             Expr::FunctionCall(name, args) => {
                 if matches!(name.as_str(), "spawn" | "join") {
                     return self.compile_thread_builtin(name, args);
@@ -1500,12 +1485,6 @@ impl<'ctx> Codegen<'ctx> {
     fn call_press_print(&self, val: IntValue<'ctx>) {
         self.builder
             .build_call(self.press_print, &[val.into()], "print")
-            .unwrap();
-    }
-
-    fn call_press_println(&self, val: IntValue<'ctx>) {
-        self.builder
-            .build_call(self.press_println, &[val.into()], "println")
             .unwrap();
     }
 
@@ -2628,18 +2607,6 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.build_return(Some(&n)).unwrap();
     }
 
-    fn build_press_println_body(&self) {
-        let entry = self.ctx.append_basic_block(self.press_println, "entry");
-        self.builder.position_at_end(entry);
-        let arg = match self.press_println.get_first_param().unwrap() {
-            BasicValueEnum::IntValue(v) => v,
-            _ => unreachable!(),
-        };
-        self.call_press_print(arg);
-        self.emit_printf("\n");
-        self.builder.build_return(None).unwrap();
-    }
-
     // ---- Native array helpers (Part 4) ------------------------------------
     //
     // Layout: malloc'd block of [len:i64][data: press_val * len]. The press_val
@@ -3069,7 +3036,6 @@ fn expr_has_foreign(
             args.iter().any(|a| expr_has_foreign(a, bodies, seen))
         }
         Expr::Update { value, .. }
-        | Expr::Print(value)
         | Expr::Neg(value)
         | Expr::Return(value) => expr_has_foreign(value, bodies, seen),
         Expr::Let { bindings, body } => {
@@ -3162,7 +3128,7 @@ fn collect_updates(expr: &Expr, out: &mut BTreeSet<String>) {
             collect_updates(left, out);
             collect_updates(right, out);
         }
-        Expr::Print(e) | Expr::Neg(e) | Expr::Return(e) => collect_updates(e, out),
+        Expr::Neg(e) | Expr::Return(e) => collect_updates(e, out),
         Expr::Import { functions, .. } => {
             for f in functions.values() {
                 collect_updates(&f.body, out);

@@ -671,35 +671,16 @@ fn test_eval_update_rebinds_variable() {
 }
 
 #[test]
-fn test_parse_print() {
+fn test_print_is_an_ordinary_call_not_a_keyword() {
+    // `print` has no special syntax; it parses as a plain function call.
     let (expr, _) = press::parse_expr("print(42)", 0).expect("parse_expr failed");
     match expr {
-        Expr::Print(e) => assert_eq!(*e, Expr::Number(42.0)),
-        _ => panic!("expected Print"),
+        Expr::FunctionCall(name, args) => {
+            assert_eq!(name, "print");
+            assert_eq!(args, vec![Expr::Number(42.0)]);
+        }
+        other => panic!("expected FunctionCall, got {:?}", other),
     }
-}
-
-#[test]
-fn test_parse_print_with_complex_expr() {
-    let (expr, _) = press::parse_expr("print(1 + 2)", 0).expect("parse_expr failed");
-    match expr {
-        Expr::Print(e) => match *e {
-            Expr::BinaryOp { op, left, right } => {
-                assert_eq!(op, press::BinOp::Add);
-                assert_eq!(*left, Expr::Number(1.0));
-                assert_eq!(*right, Expr::Number(2.0));
-            }
-            _ => panic!("expected BinaryOp inside Print"),
-        },
-        _ => panic!("expected Print"),
-    }
-}
-
-#[test]
-fn test_eval_print_returns_null() {
-    let mut interp = new_interp();
-    let expr = Expr::Print(Box::new(Expr::Number(7.0)));
-    assert_eq!(interp.eval(&expr).unwrap(), Value::Null);
 }
 
 #[test]

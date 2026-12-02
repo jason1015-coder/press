@@ -83,24 +83,6 @@ fn repl() {
             }
             continue;
         }
-        if inpt.starts_with("print(") {
-            match press::parse_print(inpt, 0) {
-                Ok((ex, end)) => {
-                    let rest = &inpt[end..].trim();
-                    if !rest.is_empty() {
-                        println!("Parse: trailing input after print()");
-                        continue;
-                    }
-                    match interp.eval(&ex) {
-                        Ok(_) => {}
-                        Err(e) => println!("Error: {}", e),
-                    }
-                    continue;
-                }
-                Err(e) => println!("Parse: {}", e),
-            }
-            continue;
-        }
         if inpt.starts_with("import(") {
             match parse_import(inpt, 0) {
                 Ok((ex, end)) => {

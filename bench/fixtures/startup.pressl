@@ -1,2 +1,2 @@
 # Trivial program — measures startup overhead
-print("hello")
+"hello"

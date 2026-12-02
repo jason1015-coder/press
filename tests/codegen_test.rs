@@ -176,18 +176,13 @@ fn codegen_update_binds_variable() {
 }
 
 #[test]
-fn codegen_print_statement() {
-    assert_eq!(run_compiled("print(42)\n"), "Number(42)\n\n");
-}
-
-#[test]
-fn codegen_foreign_call_routes_to_bridge() {
+fn codegen_foreign_call_routes_to_shim() {
     // A foreign call compiles into a call to press_foreign and does not fall back
     // to the old press_steal stub path. We only verify the codegen, so we compile
     // directly through Codegen::compile_entry instead of the full llc+gcc pipeline.
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
-    cg.compile_entry("steal( random @ py )\nprint(random(1, 10)@py)")
+    cg.compile_entry("steal( random @ py )\nrandom(1, 10)@py")
         .expect("compile_entry failed:");
 }
 
@@ -442,7 +437,7 @@ fn foreign_calls_get_per_site_cache_slots() {
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
     cg.compile_entry(
-        "steal( random @ py )\nprint(random(1, 10)@py)\nprint(random(2, 3)@py)\nprint(other(4)@js)\n",
+        "steal( random @ py )\nrandom(1, 10)@py\nrandom(2, 3)@py\nother(4)@js\n",
     )
     .expect("compile_entry failed:");
     let ir = cg.module().print_to_string().to_string();

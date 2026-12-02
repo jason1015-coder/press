@@ -11,7 +11,7 @@ def box(screen, r, g, b, x, y, w, h)(
 )
 
 let(screen = window(), st = state(12)@python;
-  ( seed(st), loop((alive_now()))( frame(screen, st) ), print("Press Pong closed") )
+  ( seed(st), loop((alive_now()))( frame(screen, st) ), print("Press Pong closed")@python )
 )
 ```
 
@@ -30,13 +30,11 @@ particular - the score bars at the top just keep counting.
 
 1. scans `pressSRC/*.pressl` for `steal( lib @ language )` and records them in `rho.list`
 2. installs each library into the `pressCACHE/<language>/` sandbox (`pip install --target pressCACHE/python pygame`)
-3. writes `press_rt.c` (the C side of the foreign-call bridge), with the Python bridge script compiled into it
-4. compiles the press sources to LLVM IR, runs `llc`, and links with `gcc press.s press_rt.c -o press`
+3. compiles the press sources to LLVM IR, runs `llc`, and links the required shims (including `shims/python`) into `press`
 
-If the build host has Python headers and a shared `libpython`, `rho build` links CPython and every `...@python` call runs
-in-process through the C API: no interpreter process, no pipes, and no `python3` needed to run the game. Without libpython
-the same embedded script is started once as `python3 -u -c <script>`; either way calls travel as `CALL name receiver argc args...`,
-the bridge imports the module, calls it, and returns the result, and a failing import is reported instead of aborting the binary.
+Foreign `...@python` calls run through the Python shim: one persistent `python3` child process per `press` invocation,
+spoken to over a tagged binary protocol on a pair of pipes. A failing import or call is reported as an error value
+instead of aborting the binary.
 
 ## How the game keeps its state
 

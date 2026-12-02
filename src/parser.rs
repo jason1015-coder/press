@@ -131,35 +131,6 @@ pub fn parse_value(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     Err(format!("Expected value at {}", pos))
 }
 
-pub fn parse_print(i: &str, pos: usize) -> Result<(Expr, usize), String> {
-    // parse_print parses `print(expr)`.
-    // `print(` is 6 characters; r starts right after the opening paren.
-    let r = &i[pos + 6..];
-    let mut depth = 1usize;
-    let mut p = 0;
-    while p < r.len() && depth > 0 {
-        match r.chars().nth(p) {
-            Some('(') => depth += 1,
-            Some(')') => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            Some(_) => {}
-            None => break,
-        }
-        p += 1;
-    }
-    if depth != 0 {
-        return Err("Unbalanced ( in print()".to_string());
-    }
-    let inner = &r[..p];
-    let (expr, _) = parse_expr(inner, 0)?;
-    let total_end = pos + 6 + p + 1;
-    Ok((Expr::Print(Box::new(expr)), total_end))
-}
-
 pub fn parse_update(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     // Parse `update name = expr`.
     let after_keyword = if i[pos..].starts_with("update ") {
@@ -761,9 +732,6 @@ pub fn parse_expr(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     ) && (i[pos..].starts_with("try(") || i[pos..].starts_with("try "))
     {
         return parse_try(i, pos);
-    }
-    if i[pos..].starts_with("print(") {
-        return parse_print(i, pos);
     }
     if i[pos..].starts_with("update") && (i.len() == pos + 6 || i.chars().nth(pos + 6) == Some(' '))
     {

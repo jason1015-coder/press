@@ -134,7 +134,7 @@ fn collect_steals(expr: &Expr, out: &mut Vec<RhoEntry>) {
                 collect_steals(a, out);
             }
         }
-        Expr::Print(e) | Expr::Neg(e) | Expr::Return(e) => collect_steals(e, out),
+        Expr::Neg(e) | Expr::Return(e) => collect_steals(e, out),
         Expr::BinaryOp { left, right, .. } => {
             collect_steals(left, out);
             collect_steals(right, out);

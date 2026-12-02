@@ -111,6 +111,12 @@ def concat(a, b):
     return str(a) + str(b)
 
 
+def py_print(*args):
+    # stdout carries the protocol, so log output goes to stderr.
+    print(*args, file=sys.stderr, flush=True)
+    return None
+
+
 def raise_intentional():
     raise RuntimeError("press python shim: intentional")
 
@@ -133,6 +139,7 @@ FUNCTIONS = {
     "inc": inc,
     "add": add,
     "concat": concat,
+    "print": py_print,
     "raise": raise_intentional,
     "eval": press_eval,
     "release": release,

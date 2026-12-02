@@ -28,5 +28,3 @@
 .DS_Store
 Thumbs.db
 
-# Generated at build time by `rho build`
-press_rt.c

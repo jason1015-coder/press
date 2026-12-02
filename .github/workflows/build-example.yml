@@ -7,9 +7,9 @@ name: Build press example (pong)
 #
 # press links against LLVM 21 (`inkwell`/`llvm-sys` pin the 21.1 API), so LLVM 21
 # is still installed in the example job: `rho build` shells out to `llc` and a
-# `gcc`-style driver to turn the emitted IR plus the generated `press_rt.c` into
-# an executable. LLVM_SYS_211_PREFIX is only needed while compiling press itself,
-# so it is not set here.
+# `gcc`-style driver to turn the emitted IR into an executable, linking the
+# shims a project needs. LLVM_SYS_211_PREFIX is only needed while compiling
+# press itself, so it is not set here.
 #
 # Windows is not in the matrix yet: `rho build` runs install commands through
 # `sh` and links the generated assembly with a `gcc`-style driver, and Windows

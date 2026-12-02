@@ -123,9 +123,9 @@ fn test_foreign_call() {
     // `func(args)@lang` is the only integration point, and its compiled bridge is
     // `press_foreign`; the interpreted path is now a stub.
     assert_output_contains(
-        "steal( random @ py )\nprint(random(1, 10)@py)\n",
+        "steal( random @ py )\nrandom(1, 10)@py\n",
         "Null",
-        "steal( random @ py ); print(random(1, 10)@py) should be accepted as a no-op foreign call",
+        "steal( random @ py ); random(1, 10)@py should be accepted as a no-op foreign call",
     );
 }
 
@@ -193,11 +193,13 @@ fn test_update_rebinds_existing_variable() {
 }
 
 #[test]
-fn test_print_outputs_value() {
-    assert_output_contains(
-        "print(42)\n",
-        "Number(42",
-        "print(42) should print Number(42",
+fn test_print_is_not_a_keyword() {
+    // print() was removed from the language; output comes only from stolen languages.
+    let output = run_repl("print(42)\n");
+    assert!(
+        !output.contains("Number(42"),
+        "print(42) must not produce Number(42), got:\n{}",
+        output
     );
 }
 

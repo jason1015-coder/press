@@ -200,25 +200,35 @@ fn build_project_with_env(source: &str, vars: &[(&str, &str)]) -> Project {
     Project { dir, binary }
 }
 
+/// Builds `prelude` followed by `expr` as the final line and returns its stdout
+/// and stderr. Press prints only a program's final value, so each checked value
+/// gets its own build.
+fn run_final(prelude: &str, expr: &str) -> (String, String) {
+    run_final_with_env(prelude, expr, &[])
+}
+
+fn run_final_with_env(prelude: &str, expr: &str, vars: &[(&str, &str)]) -> (String, String) {
+    let project = build_project_with_env(&format!("{}\n{}\n", prelude, expr), vars);
+    let run = Command::new(&project.binary).output().expect("run press");
+    assert!(run.status.success(), "press exited with {:?}", run.status);
+    (
+        String::from_utf8_lossy(&run.stdout).into_owned(),
+        String::from_utf8_lossy(&run.stderr).into_owned(),
+    )
+}
+
 #[test]
 fn node_shim_numeric_string_and_exception() {
     if !node_available() {
         eprintln!("skipping: Node development toolchain not available");
         return;
     }
-    let project = build_project(
-        r#"steal( js @ javascript "true" )
-print(inc(41))
-print(concat("press", "-js"))
-print(raise())
-"#,
-    );
-    let run = Command::new(&project.binary).output().expect("run press");
-    assert!(run.status.success(), "press exited with {:?}", run.status);
-    let stdout = String::from_utf8_lossy(&run.stdout);
-    let stderr = String::from_utf8_lossy(&run.stderr);
+    let prelude = r#"steal( js @ javascript "true" )"#;
+    let (stdout, _) = run_final(prelude, "inc(41)");
     assert!(stdout.contains("Number(42)"), "stdout: {}", stdout);
-    assert!(stdout.contains("String(\"press-js\")"), "stdout: {}", stdout);
+    let (stdout, _) = run_final(prelude, r#"concat("press", "-js")"#);
+    assert!(stdout.contains("press-js"), "stdout: {}", stdout);
+    let (stdout, stderr) = run_final(prelude, "raise()");
     assert!(stdout.contains("Error("), "stdout: {}", stdout);
     assert!(
         stderr.contains("intentional"),
@@ -254,19 +264,12 @@ fn python_shim_numeric_string_and_exception() {
         eprintln!("skipping: Python 3 not available");
         return;
     }
-    let project = build_project(
-        r#"steal( lib @ python "true" )
-print(inc(41))
-print(concat("press", "-python"))
-print(raise())
-"#,
-    );
-    let run = Command::new(&project.binary).output().expect("run press");
-    assert!(run.status.success(), "press exited with {:?}", run.status);
-    let stdout = String::from_utf8_lossy(&run.stdout);
-    let stderr = String::from_utf8_lossy(&run.stderr);
+    let prelude = r#"steal( lib @ python "true" )"#;
+    let (stdout, _) = run_final(prelude, "inc(41)");
     assert!(stdout.contains("Number(42)"), "stdout: {}", stdout);
+    let (stdout, _) = run_final(prelude, r#"concat("press", "-python")"#);
     assert!(stdout.contains("press-python"), "stdout: {}", stdout);
+    let (stdout, stderr) = run_final(prelude, "raise()");
     assert!(stdout.contains("Error("), "stdout: {}", stdout);
     assert!(
         stderr.contains("intentional"),
@@ -302,19 +305,12 @@ fn ruby_shim_numeric_string_and_exception() {
         eprintln!("skipping: Ruby development toolchain not available");
         return;
     }
-    let project = build_project(
-        r#"steal( lib @ ruby "true" )
-print(inc(41))
-print(concat("press", "-ruby"))
-print(raise())
-"#,
-    );
-    let run = Command::new(&project.binary).output().expect("run press");
-    assert!(run.status.success(), "press exited with {:?}", run.status);
-    let stdout = String::from_utf8_lossy(&run.stdout);
-    let stderr = String::from_utf8_lossy(&run.stderr);
+    let prelude = r#"steal( lib @ ruby "true" )"#;
+    let (stdout, _) = run_final(prelude, "inc(41)");
     assert!(stdout.contains("Number(42)"), "stdout: {}", stdout);
+    let (stdout, _) = run_final(prelude, r#"concat("press", "-ruby")"#);
     assert!(stdout.contains("press-ruby"), "stdout: {}", stdout);
+    let (stdout, stderr) = run_final(prelude, "raise()");
     assert!(stdout.contains("Error("), "stdout: {}", stdout);
     assert!(
         stderr.contains("intentional"),
@@ -350,19 +346,12 @@ fn lua_shim_numeric_string_and_exception() {
         eprintln!("skipping: Lua development toolchain not available");
         return;
     }
-    let project = build_project(
-        r#"steal( lib @ lua "true" )
-print(inc(41))
-print(concat("press", "-lua"))
-print(raise())
-"#,
-    );
-    let run = Command::new(&project.binary).output().expect("run press");
-    assert!(run.status.success(), "press exited with {:?}", run.status);
-    let stdout = String::from_utf8_lossy(&run.stdout);
-    let stderr = String::from_utf8_lossy(&run.stderr);
+    let prelude = r#"steal( lib @ lua "true" )"#;
+    let (stdout, _) = run_final(prelude, "inc(41)");
     assert!(stdout.contains("Number(42)"), "stdout: {}", stdout);
+    let (stdout, _) = run_final(prelude, r#"concat("press", "-lua")"#);
     assert!(stdout.contains("press-lua"), "stdout: {}", stdout);
+    let (stdout, stderr) = run_final(prelude, "raise()");
     assert!(stdout.contains("Error("), "stdout: {}", stdout);
     assert!(
         stderr.contains("intentional"),
@@ -398,18 +387,8 @@ fn missing_shim_is_an_error_not_a_crash() {
         eprintln!("skipping: llc/gcc not available");
         return;
     }
-    let project = build_project(
-        r#"steal( lib @ custom "true" )
-print(foo(1))
-"#,
-    );
-    let run = Command::new(&project.binary).output().expect("run press");
-    assert!(run.status.success(), "press exited with {:?}", run.status);
-    assert!(
-        String::from_utf8_lossy(&run.stdout).contains("Error("),
-        "stdout: {}",
-        String::from_utf8_lossy(&run.stdout)
-    );
+    let (stdout, _) = run_final(r#"steal( lib @ custom "true" )"#, "foo(1)");
+    assert!(stdout.contains("Error("), "stdout: {}", stdout);
 }
 
 #[test]
@@ -418,19 +397,12 @@ fn wasm_shim_numeric_string_and_exception() {
         eprintln!("skipping: Wasmtime development toolchain not available");
         return;
     }
-    let project = build_project(
-        r#"steal( lib @ wasm "true" )
-print(inc(41))
-print(concat("press", "-wasm"))
-print(raise())
-"#,
-    );
-    let run = Command::new(&project.binary).output().expect("run press");
-    assert!(run.status.success(), "press exited with {:?}", run.status);
-    let stdout = String::from_utf8_lossy(&run.stdout);
-    let stderr = String::from_utf8_lossy(&run.stderr);
+    let prelude = r#"steal( lib @ wasm "true" )"#;
+    let (stdout, _) = run_final(prelude, "inc(41)");
     assert!(stdout.contains("Number(42)"), "stdout: {}", stdout);
+    let (stdout, _) = run_final(prelude, r#"concat("press", "-wasm")"#);
     assert!(stdout.contains("press-wasm"), "stdout: {}", stdout);
+    let (stdout, stderr) = run_final(prelude, "raise()");
     assert!(stdout.contains("Error("), "stdout: {}", stdout);
     assert!(
         stderr.contains("intentional"),
@@ -466,19 +438,12 @@ fn worker_shim_numeric_string_and_exception() {
         eprintln!("skipping: worker toolchain not available");
         return;
     }
-    let project = build_project(
-        r#"steal( lib @ worker "true" )
-print(inc(41))
-print(concat("press", "-worker"))
-print(raise())
-"#,
-    );
-    let run = Command::new(&project.binary).output().expect("run press");
-    assert!(run.status.success(), "press exited with {:?}", run.status);
-    let stdout = String::from_utf8_lossy(&run.stdout);
-    let stderr = String::from_utf8_lossy(&run.stderr);
+    let prelude = r#"steal( lib @ worker "true" )"#;
+    let (stdout, _) = run_final(prelude, "inc(41)");
     assert!(stdout.contains("Number(42)"), "stdout: {}", stdout);
+    let (stdout, _) = run_final(prelude, r#"concat("press", "-worker")"#);
     assert!(stdout.contains("press-worker"), "stdout: {}", stdout);
+    let (stdout, stderr) = run_final(prelude, "raise()");
     assert!(stdout.contains("Error("), "stdout: {}", stdout);
     assert!(
         stderr.contains("intentional"),
@@ -515,20 +480,13 @@ fn jvm_shim_numeric_string_and_exception() {
         return;
     }
     let home = find_java_home().expect("Java home");
-    let project = build_project_with_env(
-        r#"steal( lib @ java "true" )
-print(inc(41))
-print(concat("press", "-jvm"))
-print(raise())
-"#,
-        &[("JAVA_HOME", home.to_str().expect("UTF-8 Java home"))],
-    );
-    let run = Command::new(&project.binary).output().expect("run press");
-    assert!(run.status.success(), "press exited with {:?}", run.status);
-    let stdout = String::from_utf8_lossy(&run.stdout);
-    let stderr = String::from_utf8_lossy(&run.stderr);
+    let vars = [("JAVA_HOME", home.to_str().expect("UTF-8 Java home"))];
+    let prelude = r#"steal( lib @ java "true" )"#;
+    let (stdout, _) = run_final_with_env(prelude, "inc(41)", &vars);
     assert!(stdout.contains("Number(42)"), "stdout: {}", stdout);
-    assert!(stdout.contains("String(\"press-jvm\")"), "stdout: {}", stdout);
+    let (stdout, _) = run_final_with_env(prelude, r#"concat("press", "-jvm")"#, &vars);
+    assert!(stdout.contains("press-jvm"), "stdout: {}", stdout);
+    let (stdout, stderr) = run_final_with_env(prelude, "raise()", &vars);
     assert!(stdout.contains("Error("), "stdout: {}", stdout);
     assert!(
         stderr.contains("intentional"),

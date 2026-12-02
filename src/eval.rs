@@ -196,11 +196,6 @@ impl Interp {
                 self.env.variables.insert(name.clone(), v.clone());
                 Ok(v)
             }
-            Expr::Print(e) => {
-                let v = self.eval(e)?;
-                println!("{:?}", v);
-                Ok(Value::Null)
-            }
             Expr::Block(block) => {
                 let mut last = Value::Null;
                 for expr in block {
