@@ -333,7 +333,14 @@ fn find_shared_library(prefix: &str) -> Option<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(prefix) && name.contains(".so") && path.is_file() {
+            // Exclude C++ wrapper libraries (e.g. liblua5.4-c++.so) which do
+            // not export the C ABI symbols the shim links against.
+            if name.starts_with(prefix)
+                && name.contains(".so")
+                && !name.contains("c++")
+                && !name.contains("++")
+                && path.is_file()
+            {
                 names.push(path);
             }
         }
@@ -357,7 +364,10 @@ fn detect_ruby_flags() -> Option<(String, String)> {
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if path.is_dir() && name.starts_with("ruby-") && path.join("ruby.h").is_file() {
+            if path.is_dir()
+                && name.starts_with("ruby-")
+                && (path.join("ruby.h").is_file() || path.join("ruby/ruby.h").is_file())
+            {
                 headers.push(path);
             }
         }
@@ -365,7 +375,39 @@ fn detect_ruby_flags() -> Option<(String, String)> {
     headers.sort();
     let header = headers.pop()?;
     let mut cflags = format!("-I{}", header.display());
-    // Debian and friends keep the arch-specific `ruby/config.h` one level down.
+    // Debian/Ubuntu keep the arch-specific `ruby/config.h` in a multiarch
+    // directory (e.g. /usr/include/x86_64-linux-gnu/ruby-3.3.0), not a
+    // subdirectory of the header dir. Search a couple of levels deep under
+    // the standard include roots for any directory that ships ruby/config.h.
+    let mut config_dirs: Vec<PathBuf> = Vec::new();
+    for root in ["/usr/include", "/usr/local/include"] {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if path.join("ruby/config.h").is_file() {
+                config_dirs.push(path.clone());
+            }
+            if let Ok(subentries) = fs::read_dir(&path) {
+                for sub in subentries.flatten() {
+                    let subpath = sub.path();
+                    if subpath.is_dir() && subpath.join("ruby/config.h").is_file() {
+                        config_dirs.push(subpath);
+                    }
+                }
+            }
+        }
+    }
+    config_dirs.sort();
+    config_dirs.dedup();
+    for dir in config_dirs {
+        cflags.push_str(&format!(" -I{}", dir.display()));
+    }
+    // Also cover the legacy layout where config.h lives in a subdir.
     if let Ok(entries) = fs::read_dir(&header) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -397,7 +439,16 @@ fn detect_lua_flags() -> Option<(String, String)> {
     headers.sort();
     let (name, header) = headers.pop()?;
     let lib = find_shared_library(&format!("lib{}", name))?;
-    Some((format!("-I{}", header.display()), lib.display().to_string()))
+    let mut cflags = format!("-I{}", header.display());
+    // Debian/Ubuntu may keep a multiarch luaconf include dir.
+    for root in ["/usr/include/x86_64-linux-gnu", "/usr/include/aarch64-linux-gnu", "/usr/include/arm-linux-gnueabihf", "/usr/local/include"] {
+        let p = Path::new(root).join(format!("{}-deb-multiarch.h", name));
+        if p.is_file() {
+            cflags.push_str(&format!(" -I{}", root));
+            break;
+        }
+    }
+    Some((cflags, lib.display().to_string()))
 }
 
 /// Wasmtime development files: the `wasmtime.h` header and `libwasmtime`
