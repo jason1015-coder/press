@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
 
     steps:
       - uses: actions/checkout@v4
@@ -27,8 +27,7 @@ jobs:
       # press pins LLVM 21 through inkwell/llvm-sys. llvm-sys' build script
       # reads LLVM_SYS_211_PREFIX, so LLVM must exist before any cargo command
       # that builds the crate - including `cargo check`.
-      - name: Install LLVM 21 (Linux)
-        if: runner.os == 'Linux'
+      - name: Install LLVM 21
         run: |
           wget -q https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
@@ -37,20 +36,11 @@ jobs:
           echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
 
-      - name: Install LLVM 21 (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install llvm@21
-          llvm_prefix="$(brew --prefix llvm@21)"
-          echo "LLVM_SYS_211_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
-          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
-
       # The shim tests compile a small C++ object per backend and run the
       # resulting binary. Python needs only `python3` (the shim hosts it as a
       # persistent child); Ruby, Lua and the JVM need their development files.
       # Missing toolchains make the corresponding test skip, not fail.
-      - name: Install shim toolchains (Linux)
-        if: runner.os == 'Linux'
+      - name: Install shim toolchains
         run: |
           sudo apt-get install -y g++ python3 ruby-dev liblua5.4-dev lua5.4 default-jdk
           # The lua-dev package ships the headers; the interpreter package ships
@@ -60,8 +50,7 @@ jobs:
       # The Wasm shim is written against the pinned wasmtime C API. Fetch that
       # release and point the registry's `${WASMTIME_*}` flags at it, so the
       # Wasm tests execute instead of skipping for missing dev files.
-      - name: Install wasmtime C API (Linux)
-        if: runner.os == 'Linux'
+      - name: Install wasmtime C API
         run: |
           wasmtime=wasmtime-v51.0.0-x86_64-linux-c-api
           curl -sSL -o "/tmp/$wasmtime.tar.xz" \

@@ -305,10 +305,10 @@ The `test.yml` workflow runs on every push and pull request to `main` or
 - Runs `cargo clippy --all-targets`
 - Runs `cargo test --no-fail-fast`
 
-It runs on `ubuntu-latest` and `macos-latest`. Linux also installs `g++`,
-`python3`, `ruby-dev`, `liblua5.4-dev` and `default-jdk` so the backend tests
-execute instead of skipping. A shim whose development files are absent still
-skips its tests rather than failing.
+It runs on `ubuntu-latest`, which also installs `g++`, `python3`, `ruby-dev`,
+`liblua5.4-dev` and `default-jdk` so the backend tests execute instead of
+skipping. macOS and Windows are not supported. A shim whose development files
+are absent still skips its tests rather than failing.
 
 ## Running tests
 

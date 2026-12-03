@@ -11,9 +11,8 @@ name: Build press example (pong)
 # shims a project needs. LLVM_SYS_211_PREFIX is only needed while compiling
 # press itself, so it is not set here.
 #
-# Windows is not in the matrix yet: `rho build` runs install commands through
-# `sh` and links the generated assembly with a `gcc`-style driver, and Windows
-# runners provide neither.
+# Only Linux is supported: macOS is not a target for `rho build`, and Windows
+# runners provide neither `sh` nor the `gcc`-style driver it links with.
 
 on:
   push:
@@ -52,26 +51,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install LLVM 21 tools (Linux)
-        if: runner.os == 'Linux'
+      - name: Install LLVM 21 tools
         run: |
           wget -q https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
           sudo ./llvm.sh 21
           sudo apt-get install -y llvm-21-dev libpolly-21-dev zlib1g-dev libffi-dev libxml2-dev
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
-
-      - name: Install LLVM 21 tools (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install llvm@21
-          llvm_prefix="$(brew --prefix llvm@21)"
-          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
 
       - name: Download compiler + rho
         uses: actions/download-artifact@v4
@@ -89,8 +80,7 @@ jobs:
       # The example declares `steal( pygame @ python )`, so `rho build` installs
       # pygame into `example/pressCACHE/python` with `pip install --target`.
       # 3.12 is pinned because pygame ships wheels for it; the runners' default
-      # Python (3.14 on Ubuntu 26.04, Homebrew's PEP 668 Python on macOS) is not
-      # covered by a pygame wheel.
+      # Python (3.14 on Ubuntu 26.04) is not covered by a pygame wheel.
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

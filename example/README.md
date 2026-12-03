@@ -77,6 +77,5 @@ SDL_VIDEODRIVER=dummy PRESS_PONG_LIMIT_MS=500 ./press
 
 ## Platforms
 
-Linux and macOS work through the CI workflows (`llc` + `gcc`/`clang` + Python with a pygame wheel). Windows is not
-supported yet: `rho build` runs install commands through `sh` and links the generated assembly with a `gcc`-style
-driver.
+Linux is the supported platform in CI (`llc` + `gcc` + Python with a pygame wheel). macOS and Windows are not
+supported.
