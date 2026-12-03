@@ -1,9 +1,12 @@
 name: Build press example (pong)
 
-# Two stages: the `compiler-rho` job calls build-compiler-rho.yml to produce the
-# presslang + rho binaries, and `build-example` then downloads those binaries and
-# uses the freshly built `rho` to compile the example game. Nothing here rebuilds
-# the compiler a second time.
+# Two stages: the `compiler-rho` job calls build-compiler-rho.yml to build the
+# presslang + rho binaries from this commit, and `build-example` waits for that
+# job (`needs:`) before it downloads the binaries and compiles the example game
+# with them. The compiler is therefore always built before the example runs,
+# and the downloaded `rho` is the one this run just produced: the compiler job
+# stamps the binaries with the commit and the example job refuses the artifact
+# if the stamp does not match. Nothing here rebuilds the compiler a second time.
 #
 # press links against LLVM 21 (`inkwell`/`llvm-sys` pin the 21.1 API), so LLVM 21
 # is still installed in the example job: `rho build` shells out to `llc` and a
@@ -64,6 +67,8 @@ jobs:
           sudo apt-get install -y llvm-21-dev libpolly-21-dev zlib1g-dev libffi-dev libxml2-dev
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
 
+      # `compiler-rho` has already finished, so this artifact is the compiler
+      # built from this commit in this run - never a cached or older build.
       - name: Download compiler + rho
         uses: actions/download-artifact@v4
         with:
@@ -75,6 +80,8 @@ jobs:
         run: |
           chmod +x target/release/presslang target/release/rho
           ls -la target/release/presslang target/release/rho
+          test "$(cat target/release/press-binaries.commit)" = "$GITHUB_SHA" \
+            || { echo "downloaded compiler was not built from $GITHUB_SHA"; exit 1; }
           target/release/rho help
 
       # The example declares `steal( pygame @ python )`, so `rho build` installs
@@ -90,7 +97,9 @@ jobs:
 
       - name: Build the press Pong example
         working-directory: example
-        run: ../target/release/rho build
+        run: |
+          ../target/release/rho build
+          test -f press.ll && test -x press
 
       # The game needs a display and a player, so CI runs it headless: SDL's dummy
       # driver keeps the window calls working and PRESS_PONG_LIMIT_MS ends the

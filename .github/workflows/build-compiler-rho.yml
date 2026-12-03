@@ -89,6 +89,9 @@ jobs:
         run: |
           ls -la target/release/presslang target/release/rho
           ./target/release/rho help
+          # Stamp the binaries with the commit they were built from, so a
+          # downstream job can refuse anything but this run's fresh compiler.
+          printf '%s\n' "$GITHUB_SHA" > target/release/press-binaries.commit
 
       # End-to-end smoke test of `rho build`: scan pressSRC/*.pressl, emit
       # rho.list, install the stolen deps into pressCACHE/, compile through
@@ -118,4 +121,6 @@ jobs:
           path: |
             target/release/presslang
             target/release/rho
+            target/release/press-binaries.commit
+          if-no-files-found: error
           retention-days: 7
