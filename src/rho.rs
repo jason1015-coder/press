@@ -565,6 +565,27 @@ fn lookup_shim_var(name: &str) -> Result<String, String> {
     }
 }
 
+/// Whether `rho` is running on macOS, whose toolchain differs from the distro
+/// layout the registry flags are written for: it has no non-PIE link mode and
+/// it links C++ objects against libc++ instead of libstdc++.
+fn host_is_macos() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// Translate registry flags written for the Linux layout into the macOS
+/// equivalent (`-lstdc++` -> `-lc++`). Every other flag is passed through.
+fn platform_shim_flags(flags: &str) -> String {
+    if host_is_macos() {
+        flags
+            .split_whitespace()
+            .map(|flag| if flag == "-lstdc++" { "-lc++" } else { flag })
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        flags.to_string()
+    }
+}
+
 /// Compile one shim to a localized object file. Only its getter stays global;
 /// everything else is hidden and localized so two shims cannot collide.
 fn build_shim(root: &Path, getter: &str, def: &LanguageDef) -> Result<PathBuf, String> {
@@ -586,7 +607,7 @@ fn build_shim(root: &Path, getter: &str, def: &LanguageDef) -> Result<PathBuf, S
         .shim_cxxflags
         .as_deref()
         .unwrap_or("-std=c++17 -O2 -fPIC -fvisibility=hidden");
-    let cxx = expand_env_vars(cxx)?;
+    let cxx = platform_shim_flags(&expand_env_vars(cxx)?);
     let mut cmd = Command::new("g++");
     cmd.args(cxx.split_whitespace())
         .arg("-c")
@@ -639,16 +660,23 @@ fn build_with_llvm(root: &Path, shims: &[(String, LanguageDef)]) -> Result<PathB
     let o = root.join("press.o");
     let out = root.join("press");
 
-    // `llc` defaults to the static relocation model, while gcc/clang on both
-    // Linux and macOS produce PIE executables by default; linking the two
-    // fails with "relocation R_X86_64_32 ... can not be used when making a PIE
-    // object". Emit position independent code so the object links either way.
+    // `llc` defaults to the static relocation model, while gcc/clang on Linux
+    // produce PIE executables by default; linking the two fails with
+    // "relocation R_X86_64_32 ... can not be used when making a PIE object".
+    // Linux therefore links with `-no-pie` below, which works with the static
+    // model. macOS only produces PIE executables, so it needs position
+    // independent code and the default (PIC) relocation model.
     // `-filetype=obj` produces a native object file directly, skipping the
     // intermediate assembly step (Part 10 build graph).
+    let relocation = if host_is_macos() {
+        "-relocation-model=pic"
+    } else {
+        "-relocation-model=static"
+    };
     let llc = Command::new("llc")
         .args([
             "-O2",
-            "-relocation-model=static",
+            relocation,
             "-filetype=obj",
             ll.to_str().unwrap(),
             "-o",
@@ -667,17 +695,23 @@ fn build_with_llvm(root: &Path, shims: &[(String, LanguageDef)]) -> Result<PathB
     for (getter, def) in shims {
         objects.push(build_shim(root, getter, def)?);
         if let Some(flags) = &def.shim_ldflags {
-            ldflags.extend(expand_env_vars(flags)?.split_whitespace().map(str::to_string));
+            let flags = platform_shim_flags(&expand_env_vars(flags)?);
+            ldflags.extend(flags.split_whitespace().map(str::to_string));
         }
     }
 
     // Some distros build gcc with PIE enabled by default; `-no-pie` keeps the
-    // link working on both PIE-default and non-PIE-default toolchains.
+    // link working on both PIE-default and non-PIE-default toolchains. Apple's
+    // linker has no non-PIE mode and rejects the flag, so it is skipped there.
+    let mut link_args = vec!["-O2", "-pthread"];
+    if !host_is_macos() {
+        link_args.push("-no-pie");
+    }
     let gcc = Command::new("gcc")
         .args(&objects)
         .arg("-o")
         .arg(out.to_str().unwrap())
-        .args(["-O2", "-no-pie", "-pthread"])
+        .args(&link_args)
         .args(&ldflags)
         .args(&ldflags)
         .status()

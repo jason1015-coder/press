@@ -53,6 +53,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+// Darwin names the anonymous mapping flag MAP_ANON; both are the same bit.
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+
 #ifdef __linux__
 #include <linux/futex.h>
 #include <sys/prctl.h>
