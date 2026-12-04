@@ -1,25 +1,42 @@
 use press::ecosystem::{LanguageDef, RhoEntry, RhoList};
 use press::rho_scan::collect_steals_from_text;
 use rayon::prelude::*;
+mod rho_ui;
+
 use std::collections::HashSet;
 use std::fs;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 {
-        print_usage();
+    if args.len() >= 2 {
+        dispatch(&args[1..]);
         return;
     }
-    match args[1].as_str() {
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        match rho_ui::run_menu() {
+            Ok(Some(argv)) => dispatch(&argv),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
+    } else {
+        print_usage();
+    }
+}
+
+fn dispatch(args: &[String]) {
+    match args[0].as_str() {
         "help" => cmd_help(),
         "build" => cmd_build(),
         "index" => cmd_index(),
-        "sandbox" => cmd_sandbox(&args[2..]),
-        "get" => cmd_get(&args[2..]),
-        _ => {
-            eprintln!("Unknown command: {}", args[1]);
+        "sandbox" => cmd_sandbox(&args[1..]),
+        other => {
+            eprintln!("Unknown command: {}", other);
             print_usage();
             std::process::exit(1);
         }
@@ -36,7 +53,6 @@ fn print_usage() {
     );
     println!("  rho index           Write pressINDEX/<lang>/<lib>.json member lists");
     println!("  rho sandbox <lang>  Print the sandbox path for a language");
-    println!("  rho get <lib>@<lang>[ \"custom cmd\"]  Record a dependency (deprecated in favor of rho build)");
 }
 
 fn cmd_help() {
@@ -96,56 +112,200 @@ fn write_rho_list(root: &Path, entries: &[RhoEntry]) -> Result<RhoList, String> 
     Ok(list)
 }
 
-fn load_rho_list(root: &Path) -> Result<RhoList, String> {
-    let path = root.join("rho.list");
-    if !path.exists() {
-        return Ok(RhoList::new());
+/// Package managers probed on the host, in order, with the binary that proves
+/// each one is installed.
+const PACKAGE_MANAGERS: [(&str, &str); 4] = [
+    ("apt", "apt-get"),
+    ("dnf", "dnf"),
+    ("zypper", "zypper"),
+    ("pacman", "pacman"),
+];
+
+/// Make sure every language recorded for this project has its host toolchain
+/// before any build output starts. A missing toolchain is installed through the
+/// host package manager after the user confirms; sudo verifies the password up
+/// front so the install itself does not stall on a prompt.
+fn ensure_toolchains(root: &Path) -> Result<(), String> {
+    let mut languages: Vec<String> = scan_pressl_files(root)?
+        .into_iter()
+        .map(|e| e.language)
+        .collect();
+    languages.sort();
+    languages.dedup();
+    for lang in languages {
+        let Ok(def) = press::ecosystem::resolve_language(&lang) else {
+            continue;
+        };
+        let Some(check) = def.tool_check.clone() else {
+            continue;
+        };
+        if !tool_present(&check) {
+            install_toolchain(&def, &check)?;
+        }
     }
-    let text = fs::read_to_string(&path).map_err(|e| format!("failed to read rho.list: {}", e))?;
-    serde_json::from_str(&text).map_err(|e| format!("failed to parse rho.list: {}", e))
+    Ok(())
+}
+
+fn install_toolchain(def: &LanguageDef, check: &str) -> Result<(), String> {
+    let name = &def.name;
+    let Some(manager) = PACKAGE_MANAGERS
+        .iter()
+        .find(|(_, bin)| command_exists(bin))
+        .map(|(manager, _)| *manager)
+    else {
+        return Err(format!(
+            "{} toolchain is missing and no supported package manager was found; \
+             install it and run `{}` to verify",
+            name, check
+        ));
+    };
+    let Some(packages) = def.toolchain_packages.get(manager) else {
+        return Err(format!(
+            "{} toolchain is missing and has no {} package; install it and run `{}` to verify",
+            name, manager, check
+        ));
+    };
+
+    let install = match manager {
+        "apt" => format!("apt-get update && apt-get install -y {}", packages),
+        "dnf" => format!("dnf install -y {}", packages),
+        "zypper" => format!("zypper --non-interactive install {}", packages),
+        _ => format!("pacman -S --noconfirm --needed {}", packages),
+    };
+    let command = if is_root() {
+        install
+    } else {
+        format!("sudo -v && sudo sh -c '{}'", install)
+    };
+
+    if !std::io::stdin().is_terminal() {
+        return Err(format!(
+            "{} toolchain is missing; install it with `{}`",
+            name, command
+        ));
+    }
+    println!("{} toolchain is missing (`{}` failed).", name, check);
+    println!("rho can install it with:\n  {}", command);
+    print!("Install now? [Y/n] ");
+    std::io::stdout()
+        .flush()
+        .map_err(|e| format!("failed to write prompt: {}", e))?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| format!("failed to read answer: {}", e))?;
+    let answer = answer.trim().to_ascii_lowercase();
+    if !(answer.is_empty() || answer == "y" || answer == "yes") {
+        return Err(format!("{} toolchain is required; installation declined", name));
+    }
+
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(&command)
+        .status()
+        .map_err(|e| format!("failed to run `{}`: {}", command, e))?;
+    if !status.success() {
+        return Err(format!("installing the {} toolchain failed: `{}`", name, command));
+    }
+    if !tool_present(check) {
+        return Err(format!(
+            "{} toolchain is still missing after installing; run `{}` to verify",
+            name, check
+        ));
+    }
+    println!("{} toolchain installed.", name);
+    Ok(())
+}
+
+fn tool_present(check: &str) -> bool {
+    Command::new("sh")
+        .arg("-c")
+        .arg(check)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn command_exists(bin: &str) -> bool {
+    tool_present(&format!("command -v {}", bin))
+}
+
+fn is_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| o.stdout == b"0\n")
+        .unwrap_or(false)
 }
 
 fn cmd_build() {
-    if let Err(e) = run_build() {
+    let root = project_root();
+    let interactive = std::io::stdout().is_terminal();
+    if let Err(e) = ensure_toolchains(&root) {
         eprintln!("Error: {}", e);
         std::process::exit(1);
     }
+    let (progress, updates) = rho_ui::Progress::new();
+    std::thread::spawn(move || {
+        let result = run_build(&progress);
+        progress.finish(result);
+    });
+    match rho_ui::watch_build(updates, interactive, &root) {
+        Some(Ok(out)) => println!("Build successful: {}", out.display()),
+        Some(Err(e)) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+        None => {
+            eprintln!("Build cancelled");
+            std::process::exit(130);
+        }
+    }
 }
 
-fn run_build() -> Result<(), String> {
+fn run_build(progress: &rho_ui::Progress) -> Result<PathBuf, String> {
     let root = project_root();
     let sandbox = RhoList::sandbox_dir(&root);
     fs::create_dir_all(&sandbox).map_err(|e| format!("failed to create pressCACHE/: {}", e))?;
 
-    let entries = scan_pressl_files(&root)?;
-    let list = write_rho_list(&root, &entries)?;
+    let list = progress.step("Scan .pressl files", || {
+        let entries = scan_pressl_files(&root)?;
+        write_rho_list(&root, &entries)
+    })?;
 
     if list.languages.is_empty() {
-        println!("No dependencies recorded. Building press sources directly with LLVM.");
+        progress.log("No dependencies recorded. Building press sources directly with LLVM.");
     } else {
-        println!(
+        progress.log(format!(
             "Installing {} language ecosystem(s) into pressCACHE/ sandbox...",
             list.languages.len()
-        );
-        list.languages
-            .par_iter()
-            .try_for_each(|(lang, vec)| install_language_sandbox(&root, lang, vec))?;
+        ));
+        list.languages.par_iter().try_for_each(|(lang, vec)| {
+            progress.step(format!("Install {} sandbox", lang), || {
+                install_language_sandbox(progress, &root, lang, vec)
+            })
+        })?;
     }
 
-    let shims = collect_shims(&list)?;
-    let out = build_with_llvm(&root, &shims)?;
-    println!("Build successful: {}", out.display());
-    Ok(())
+    let shims = collect_shims(progress, &list)?;
+    build_with_llvm(progress, &root, &shims)
 }
 
 /// Create the pressCACHE layout and per-language sandbox dirs for all
 /// available and customizable language flags up front.
 
-fn install_language_sandbox(root: &Path, lang: &str, entries: &[RhoEntry]) -> Result<(), String> {
+fn install_language_sandbox(
+    progress: &rho_ui::Progress,
+    root: &Path,
+    lang: &str,
+    entries: &[RhoEntry],
+) -> Result<(), String> {
     let def = match press::ecosystem::resolve_language(lang) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("Warning: skipping unknown language '{}': {}", lang, e);
+            progress.log(format!("Warning: skipping unknown language '{}': {}", lang, e));
             return Ok(());
         }
     };
@@ -155,10 +315,8 @@ fn install_language_sandbox(root: &Path, lang: &str, entries: &[RhoEntry]) -> Re
 
     // Check tool presence when the language declares one.
     if let Some(check_cmd) = &def.tool_check {
-        let status = Command::new("sh")
-            .arg("-c")
-            .arg(check_cmd)
-            .status()
+        let status = progress
+            .run(Command::new("sh").arg("-c").arg(check_cmd))
             .map_err(|e| format!("failed to run tool check for {}: {}", lang, e))?;
         if !status.success() {
             return Err(format!(
@@ -169,21 +327,24 @@ fn install_language_sandbox(root: &Path, lang: &str, entries: &[RhoEntry]) -> Re
     }
 
     for e in entries {
-        install_entry(&lang_sandbox, &def, e)?;
+        install_entry(progress, &lang_sandbox, &def, e)?;
     }
     Ok(())
 }
 
-fn install_entry(sandbox: &Path, def: &LanguageDef, entry: &RhoEntry) -> Result<(), String> {
+fn install_entry(
+    progress: &rho_ui::Progress,
+    sandbox: &Path,
+    def: &LanguageDef,
+    entry: &RhoEntry,
+) -> Result<(), String> {
     let lib = &entry.library;
     let lang = &entry.language;
 
     // Custom command takes precedence over the language's auto install template.
     if let Some(cmd) = &entry.command {
-        let status = Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .status()
+        let status = progress
+            .run(Command::new("sh").arg("-c").arg(cmd))
             .map_err(|io_err| {
                 format!(
                     "failed to run custom command for {}@{}: {}",
@@ -196,15 +357,13 @@ fn install_entry(sandbox: &Path, def: &LanguageDef, entry: &RhoEntry) -> Result<
                 lib, lang, cmd
             ));
         }
-        println!("  custom install for {}@{}: {}", lib, lang, cmd);
+        progress.log(format!("custom install for {}@{}: {}", lib, lang, cmd));
         return Ok(());
     }
 
     if let Some(install_cmd) = def.install_command(lib, sandbox) {
-        let status = Command::new("sh")
-            .arg("-c")
-            .arg(&install_cmd)
-            .status()
+        let status = progress
+            .run(Command::new("sh").arg("-c").arg(&install_cmd))
             .map_err(|io_err| format!("failed to run install for {}@{}: {}", lib, lang, io_err))?;
         if !status.success() {
             return Err(format!(
@@ -212,21 +371,24 @@ fn install_entry(sandbox: &Path, def: &LanguageDef, entry: &RhoEntry) -> Result<
                 lib, lang, install_cmd
             ));
         }
-        println!("  installed {}@{} into sandbox", lib, lang);
+        progress.log(format!("installed {}@{} into sandbox", lib, lang));
         return Ok(());
     }
 
     // No auto install path available. Record-only for manual ecosystems.
-    println!(
-        "  recorded {}@{} (no auto install path; install manually into the sandbox)",
+    progress.log(format!(
+        "recorded {}@{} (no auto install path; install manually into the sandbox)",
         lib, lang
-    );
+    ));
     Ok(())
 }
 
 /// Shims needed by the languages present in `rho.list`, deduplicated by
 /// exported getter symbol. Aliases (`js`, `node`) map to the same shim.
-fn collect_shims(list: &RhoList) -> Result<Vec<(String, LanguageDef)>, String> {
+fn collect_shims(
+    progress: &rho_ui::Progress,
+    list: &RhoList,
+) -> Result<Vec<(String, LanguageDef)>, String> {
     let mut seen = HashSet::new();
     let mut shims = Vec::new();
     for lang in list.languages.keys() {
@@ -238,10 +400,10 @@ fn collect_shims(list: &RhoList) -> Result<Vec<(String, LanguageDef)>, String> {
             continue;
         };
         if def.shim_src.is_none() {
-            eprintln!(
+            progress.log(format!(
                 "Warning: language '{}' declares shim {} but no shim_src; its foreign calls will report an error",
                 def.key, getter
-            );
+            ));
             continue;
         }
         if seen.insert(getter.clone()) {
@@ -565,30 +727,14 @@ fn lookup_shim_var(name: &str) -> Result<String, String> {
     }
 }
 
-/// Whether `rho` is running on macOS, whose toolchain differs from the distro
-/// layout the registry flags are written for: it has no non-PIE link mode and
-/// it links C++ objects against libc++ instead of libstdc++.
-fn host_is_macos() -> bool {
-    cfg!(target_os = "macos")
-}
-
-/// Translate registry flags written for the Linux layout into the macOS
-/// equivalent (`-lstdc++` -> `-lc++`). Every other flag is passed through.
-fn platform_shim_flags(flags: &str) -> String {
-    if host_is_macos() {
-        flags
-            .split_whitespace()
-            .map(|flag| if flag == "-lstdc++" { "-lc++" } else { flag })
-            .collect::<Vec<_>>()
-            .join(" ")
-    } else {
-        flags.to_string()
-    }
-}
-
 /// Compile one shim to a localized object file. Only its getter stays global;
 /// everything else is hidden and localized so two shims cannot collide.
-fn build_shim(root: &Path, getter: &str, def: &LanguageDef) -> Result<PathBuf, String> {
+fn build_shim(
+    progress: &rho_ui::Progress,
+    root: &Path,
+    getter: &str,
+    def: &LanguageDef,
+) -> Result<PathBuf, String> {
     let relative = def.shim_src.as_deref().ok_or_else(|| {
         format!("language '{}' declares shim {} but no shim_src", def.key, getter)
     })?;
@@ -607,15 +753,16 @@ fn build_shim(root: &Path, getter: &str, def: &LanguageDef) -> Result<PathBuf, S
         .shim_cxxflags
         .as_deref()
         .unwrap_or("-std=c++17 -O2 -fPIC -fvisibility=hidden");
-    let cxx = platform_shim_flags(&expand_env_vars(cxx)?);
-    let mut cmd = Command::new("g++");
-    cmd.args(cxx.split_whitespace())
-        .arg("-c")
-        .arg(&source)
-        .arg("-o")
-        .arg(&object);
-    let status = cmd
-        .status()
+    let cxx = expand_env_vars(cxx)?;
+    let status = progress
+        .run(
+            Command::new("g++")
+                .args(cxx.split_whitespace())
+                .arg("-c")
+                .arg(&source)
+                .arg("-o")
+                .arg(&object),
+        )
         .map_err(|e| format!("g++ invocation failed for {}: {}", getter, e))?;
     if !status.success() {
         return Err(format!("shim {} failed to compile", getter));
@@ -623,20 +770,20 @@ fn build_shim(root: &Path, getter: &str, def: &LanguageDef) -> Result<PathBuf, S
 
     // Localize hidden symbols when the binutils tool is present; the getter
     // keeps default visibility so the weak reference in the IR resolves.
-    if let Ok(status) = Command::new("objcopy")
-        .arg("--localize-hidden")
-        .arg(&object)
-        .status()
-    {
+    if let Ok(status) = progress.run(Command::new("objcopy").arg("--localize-hidden").arg(&object)) {
         if !status.success() {
             return Err(format!("objcopy --localize-hidden failed for {}", getter));
         }
     }
-    println!("  built shim {} -> {}", getter, object.display());
+    progress.log(format!("built shim {} -> {}", getter, object.display()));
     Ok(object)
 }
 
-fn build_with_llvm(root: &Path, shims: &[(String, LanguageDef)]) -> Result<PathBuf, String> {
+fn build_with_llvm(
+    progress: &rho_ui::Progress,
+    root: &Path,
+    shims: &[(String, LanguageDef)],
+) -> Result<PathBuf, String> {
     // Find a single entry point: pressSRC/main.pressl, otherwise main.pressl.
     let candidates = [root.join("pressSRC/main.pressl"), root.join("main.pressl")];
     let entry = candidates.iter().find(|p| p.exists()).ok_or_else(|| {
@@ -646,16 +793,17 @@ fn build_with_llvm(root: &Path, shims: &[(String, LanguageDef)]) -> Result<PathB
     let source = std::fs::read_to_string(entry)
         .map_err(|e| format!("failed to read {}: {}", entry.display(), e))?;
 
-    // Compile the press source to LLVM IR using the press codegen backend.
-    let ctx = inkwell::context::Context::create();
-    let mut cg = press::codegen::Codegen::new(&ctx);
-    cg.compile_entry(&source)
-        .map_err(|e| format!("codegen error: {}", e))?;
-
     let ll = root.join("press.ll");
-    cg.module()
-        .print_to_file(&ll)
-        .map_err(|e| format!("failed to write press.ll: {}", e))?;
+    progress.step("Generate LLVM IR", || {
+        // Compile the press source to LLVM IR using the press codegen backend.
+        let ctx = inkwell::context::Context::create();
+        let mut cg = press::codegen::Codegen::new(&ctx);
+        cg.compile_entry(&source)
+            .map_err(|e| format!("codegen error: {}", e))?;
+        cg.module()
+            .print_to_file(&ll)
+            .map_err(|e| format!("failed to write press.ll: {}", e))
+    })?;
 
     let o = root.join("press.o");
     let out = root.join("press");
@@ -664,62 +812,59 @@ fn build_with_llvm(root: &Path, shims: &[(String, LanguageDef)]) -> Result<PathB
     // produce PIE executables by default; linking the two fails with
     // "relocation R_X86_64_32 ... can not be used when making a PIE object".
     // Linux therefore links with `-no-pie` below, which works with the static
-    // model. macOS only produces PIE executables, so it needs position
-    // independent code and the default (PIC) relocation model.
-    // `-filetype=obj` produces a native object file directly, skipping the
-    // intermediate assembly step (Part 10 build graph).
-    let relocation = if host_is_macos() {
-        "-relocation-model=pic"
-    } else {
-        "-relocation-model=static"
-    };
-    let llc = Command::new("llc")
-        .args([
-            "-O2",
-            relocation,
-            "-filetype=obj",
-            ll.to_str().unwrap(),
-            "-o",
-            o.to_str().unwrap(),
-        ])
-        .status()
-        .map_err(|e| format!("llc invocation failed (is llc on PATH?): {}", e))?;
-
-    if !llc.success() {
-        return Err("LLVM IR -> object failed (llc not found)".to_string());
-    }
+    // model. `-filetype=obj` produces a native object file directly, skipping
+    // the intermediate assembly step (Part 10 build graph).
+    progress.step("Compile LLVM IR to object (llc)", || {
+        let llc = progress
+            .run(Command::new("llc").args([
+                "-O2",
+                "-relocation-model=static",
+                "-filetype=obj",
+                ll.to_str().unwrap(),
+                "-o",
+                o.to_str().unwrap(),
+            ]))
+            .map_err(|e| format!("llc invocation failed (is llc on PATH?): {}", e))?;
+        if !llc.success() {
+            return Err("LLVM IR -> object failed (llc not found)".to_string());
+        }
+        Ok(())
+    })?;
 
     let mut objects = Vec::new();
     objects.push(o.clone());
     let mut ldflags = Vec::new();
     for (getter, def) in shims {
-        objects.push(build_shim(root, getter, def)?);
+        let object = progress.step(format!("Build shim {}", getter), || {
+            build_shim(progress, root, getter, def)
+        })?;
+        objects.push(object);
         if let Some(flags) = &def.shim_ldflags {
-            let flags = platform_shim_flags(&expand_env_vars(flags)?);
+            let flags = expand_env_vars(flags)?;
             ldflags.extend(flags.split_whitespace().map(str::to_string));
         }
     }
 
     // Some distros build gcc with PIE enabled by default; `-no-pie` keeps the
-    // link working on both PIE-default and non-PIE-default toolchains. Apple's
-    // linker has no non-PIE mode and rejects the flag, so it is skipped there.
-    let mut link_args = vec!["-O2", "-pthread"];
-    if !host_is_macos() {
-        link_args.push("-no-pie");
-    }
-    let gcc = Command::new("gcc")
-        .args(&objects)
-        .arg("-o")
-        .arg(out.to_str().unwrap())
-        .args(&link_args)
-        .args(&ldflags)
-        .args(&ldflags)
-        .status()
-        .map_err(|e| format!("linker invocation failed (is gcc/cc on PATH?): {}", e))?;
-
-    if !gcc.success() {
-        return Err("assembly -> executable failed (gcc not found or link failed)".to_string());
-    }
+    // link working on both PIE-default and non-PIE-default toolchains.
+    let link_args = vec!["-O2", "-pthread", "-no-pie"];
+    progress.step("Link executable (gcc)", || {
+        let gcc = progress
+            .run(
+                Command::new("gcc")
+                    .args(&objects)
+                    .arg("-o")
+                    .arg(out.to_str().unwrap())
+                    .args(&link_args)
+                    .args(&ldflags)
+                    .args(&ldflags),
+            )
+            .map_err(|e| format!("linker invocation failed (is gcc/cc on PATH?): {}", e))?;
+        if !gcc.success() {
+            return Err("assembly -> executable failed (gcc not found or link failed)".to_string());
+        }
+        Ok(())
+    })?;
 
     Ok(out)
 }
@@ -776,53 +921,4 @@ fn cmd_sandbox(args: &[String]) {
     let lang = &args[0];
     let path = RhoList::language_sandbox(&root, lang);
     println!("{}", path.display());
-}
-
-fn cmd_get(args: &[String]) {
-    if let Err(e) = run_get(args) {
-        eprintln!("Error: {}", e);
-        std::process::exit(1);
-    }
-}
-
-fn run_get(args: &[String]) -> Result<(), String> {
-    if args.is_empty() {
-        return Err("Please specify a library in format <library>@<language>".to_string());
-    }
-    let spec = &args[0];
-    let parts: Vec<&str> = spec.split('@').collect();
-    if parts.len() != 2 {
-        return Err("Invalid format. Use <library>@<language>".to_string());
-    }
-    let library = parts[0];
-    let language = parts[1].to_lowercase();
-
-    let _def = press::ecosystem::resolve_language(&language)?;
-
-    // Map the old "press" keyword to a no-op acknowledgment.
-    if language == "press" {
-        println!(
-            "steal() recorded for {} (press subset acknowledges the dependency)",
-            library
-        );
-        return Ok(());
-    }
-
-    // Write into rho.list grouped by language.
-    let root = project_root();
-    let mut list = load_rho_list(&root).unwrap_or_else(|e| {
-        eprintln!("Warning: could not load existing rho.list: {}", e);
-        RhoList::new()
-    });
-    list.add(language.clone(), library.to_string(), None);
-    let path = root.join("rho.list");
-    let text = serde_json::to_string_pretty(&list)
-        .map_err(|e| format!("failed to serialize rho.list: {}", e))?;
-    fs::write(&path, text).map_err(|e| format!("failed to write rho.list: {}", e))?;
-
-    println!(
-        "Recorded {}@{} in rho.list. Run `rho build` to install and compile.",
-        library, language
-    );
-    Ok(())
 }

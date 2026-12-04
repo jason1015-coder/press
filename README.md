@@ -7,7 +7,7 @@ press is a small LLVM-compiled language with a package tool (`rho`) for recordin
 | Binary | Purpose |
 |--------|---------|
 | `presslang` | REPL for ad-hoc evaluation of the press expression subset (interpreter) |
-| `rho` | Package tool: `rho build`, `rho index`, `rho sandbox`, `rho get` |
+| `rho` | Package tool: `rho build`, `rho index`, `rho sandbox`; run with no arguments for an interactive menu |
 | `press_bench` | Benchmark harness used by `bench/run.sh` |
 
 All three binaries are built from this workspace.
@@ -46,6 +46,10 @@ EOF
 ```
 
 `rho build` scans every `.pressl` file in the project, generates `rho.list` from the `steal()` forms it finds, installs each language and library into a sandbox under `pressCACHE/`, and then builds the project through LLVM. On success it prints the executable path; on failure it prints the error and exits non-zero.
+
+Running `rho` with no arguments in a terminal opens a menu listing `build`, `index`, `sandbox` and `help`. Commands that need an argument (such as `sandbox <language>`) prompt for it. Press `/` in the menu to search your home directory for projects (directories containing `.pressl` files or a `rho.list`), filter the list as you type, and press Enter to run the chosen command inside that project. Outside a terminal, `rho` prints its usage and exits.
+
+In a terminal, `rho build` shows a progress view: each stage has a spinner, then a ✔ or ✘ with its duration, and the output of the running install or compile command streams into a log pane. Non-terminal runs (such as CI) print the same stages as plain text.
 
 ## Language syntax
 
@@ -162,13 +166,12 @@ inc(41)@python   // explicit override
 - `rho index` writes `pressINDEX/<language>/<library>.json` member lists from each registry entry's index command; the resolver uses them for `use()` members and "did you mean" errors.
 - `rho build` generates `rho.list` from `.pressl` files, installs each language and its libraries into a per-project sandbox under `pressCACHE/<language>/`, compiles the required shims, and builds the project through LLVM. It returns the executable path on success, or an error on failure.
 - `rho sandbox <language>` prints the sandbox path for a language.
-- `rho get <library>@<language>` is kept for compatibility and records the dependency in `rho.list` (deprecated in favor of `rho build`/`rho index`).
 
 ## Project layout
 
 - `main.pressl` — entry point when `pressSRC/main.pressl` does not exist.
 - `pressSRC/` — directory that holds `.pressl` source files.
-- `rho.list` — auto-generated project record. Each entry is `{"language": "...", "library": "...", "command": null or "..."}`, grouped by language.
+- `rho.list` — project dependency record, committed to version control like `go.mod` or `Cargo.toml`. `rho build` regenerates it from the `steal()` forms. Each entry is `{"language": "...", "library": "...", "command": null or "..."}`, grouped by language.
 - `pressCACHE/` — per-project sandbox, gitignored. Each language gets its own subdirectory under it.
 
 ## Supported ecosystems
@@ -225,7 +228,8 @@ never reaches the host as a crash.
 ## Source layout
 
 - `src/main.rs` — presslang REPL (expression subset)
-- `src/rho.rs` — `rho` binary (`build`, `index`, `sandbox`, `get`)
+- `src/rho.rs` — `rho` binary (`build`, `index`, `sandbox`, and the no-argument menu)
+- `src/rho_ui.rs` — ratatui views for `rho`: the build progress log and the menu with project search
 - `src/codegen.rs` — LLVM codegen: NaN-boxed values, unboxed locals, native arrays, foreign calls
 - `src/value.rs` — `press_val` NaN-boxing constants and encode/decode helpers
 - `src/abi.rs` — Rust mirror of the C shim ABI plus the compile-time getter table
@@ -264,7 +268,13 @@ LLVM_SYS_211_PREFIX=/usr/lib/llvm-21 cargo build --release
 host toolchains for the languages used in the project (pip, npm, cargo, go,
 ...). A shim that needs development files is built only when its language is
 present; missing files make that shim a build error, not a runtime surprise.
-When a required command is missing, `rho build` reports which one to verify.
+When a host toolchain is missing, `rho build` asks before installing it through
+the first supported package manager it finds (`apt`, `dnf`, `zypper` or
+`pacman`); if you decline, or no package mapping exists for that manager, it
+reports which command to install and verify. Package names come from the
+`pkg_<manager>` keys in each language's file under `ecosystems/`. Installs need
+sudo; `rho build` checks the password before starting so the build does not
+stall. Non-interactive runs never prompt and never install.
 
 ### Release .deb package (Ubuntu)
 
@@ -340,9 +350,10 @@ migration plan are recorded in [`BENCH.md`](BENCH.md) and
 These are deliberate decisions from the migration plan, documented rather than
 half-implemented:
 
+- **Linux only.** macOS and Windows are not supported.
 - **64-bit targets only.** A `press_val` is a NaN-boxed `u64`: an `f64` inline,
   otherwise a tag plus a 48-bit payload. This assumes 64-bit pointers that fit
-  in 48 bits (x86-64 and aarch64 Linux/macOS); 32-bit targets are not supported.
+  in 48 bits (x86-64 and aarch64 Linux); 32-bit targets are not supported.
 - **No cycle collector.** `press_retain` and `press_release` are no-ops; numbers,
   booleans and null are immediates and string literals are immortal globals.
   Native arrays are `calloc`'d blocks that live until `free(a)` or process exit,

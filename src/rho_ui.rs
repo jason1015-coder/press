@@ -1,0 +1,770 @@
+//! Terminal UI for `rho`: the no-argument command menu and the live progress
+//! view for `rho build`. The build pipeline reports through [`Progress`]; the
+//! interactive view (or a plain printer when stdout is not a terminal, e.g. CI)
+//! consumes those updates.
+
+use std::collections::VecDeque;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
+use ratatui::{DefaultTerminal, Frame};
+
+const LOG_CAPACITY: usize = 2000;
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// One update from the build pipeline to whoever is watching it.
+pub enum Update {
+    Start(String),
+    Log(String),
+    Done { label: String, error: Option<String> },
+    Finish(Result<PathBuf, String>),
+}
+
+/// Sending half handed to the build pipeline.
+pub struct Progress {
+    tx: Sender<Update>,
+}
+
+impl Progress {
+    pub fn new() -> (Progress, Receiver<Update>) {
+        let (tx, rx) = channel();
+        (Progress { tx }, rx)
+    }
+
+    fn send(&self, update: Update) {
+        // The watcher may already be gone (e.g. cancelled); ignore that.
+        let _ = self.tx.send(update);
+    }
+
+    pub fn log(&self, line: impl AsRef<str>) {
+        self.send(Update::Log(sanitize(line.as_ref())));
+    }
+
+    /// Run `f` as a named step, reporting when it starts and how it ends.
+    pub fn step<T>(
+        &self,
+        label: impl Into<String>,
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let label = label.into();
+        self.send(Update::Start(label.clone()));
+        let result = f();
+        self.send(Update::Done {
+            label,
+            error: result.as_ref().err().cloned(),
+        });
+        result
+    }
+
+    pub fn finish(&self, result: Result<PathBuf, String>) {
+        self.send(Update::Finish(result));
+    }
+
+    /// Run a child process, streaming its stdout and stderr into the log.
+    pub fn run(&self, cmd: &mut Command) -> io::Result<ExitStatus> {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        std::thread::scope(|scope| {
+            if let Some(out) = stdout {
+                scope.spawn(move || self.pump(out));
+            }
+            if let Some(err) = stderr {
+                scope.spawn(move || self.pump(err));
+            }
+            child.wait()
+        })
+    }
+
+    fn pump(&self, reader: impl Read) {
+        for line in BufReader::new(reader).lines().map_while(Result::ok) {
+            self.log(line);
+        }
+    }
+}
+
+/// Strip ANSI escapes and control characters so child output can't disturb the screen.
+fn sanitize(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if n.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+            }
+            '\t' => out.push_str("    "),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Show the build's progress until it finishes. Returns `None` if the user cancels.
+pub fn watch_build(
+    rx: Receiver<Update>,
+    interactive: bool,
+    project: &Path,
+) -> Option<Result<PathBuf, String>> {
+    if !interactive {
+        return Some(print_updates(rx));
+    }
+    match build_view(rx, project) {
+        Ok(outcome) => outcome,
+        Err(e) => Some(Err(format!("terminal error: {}", e))),
+    }
+}
+
+fn print_updates(rx: Receiver<Update>) -> Result<PathBuf, String> {
+    for update in rx {
+        match update {
+            Update::Start(label) => println!("==> {}", label),
+            Update::Log(line) => println!("    {}", line),
+            Update::Done {
+                label,
+                error: Some(e),
+            } => eprintln!("==> {} failed: {}", label, e),
+            Update::Done { .. } => {}
+            Update::Finish(result) => return result,
+        }
+    }
+    Err("build thread stopped unexpectedly".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Build progress view
+// ---------------------------------------------------------------------------
+
+struct Step {
+    label: String,
+    started: Instant,
+    ended: Option<Instant>,
+    error: Option<String>,
+}
+
+struct BuildView {
+    project: String,
+    steps: Vec<Step>,
+    log: VecDeque<String>,
+    result: Option<Result<PathBuf, String>>,
+    frame: usize,
+}
+
+impl BuildView {
+    fn new(project: &Path) -> Self {
+        BuildView {
+            project: project.display().to_string(),
+            steps: Vec::new(),
+            log: VecDeque::new(),
+            result: None,
+            frame: 0,
+        }
+    }
+
+    fn push_log(&mut self, line: String) {
+        if self.log.len() == LOG_CAPACITY {
+            self.log.pop_front();
+        }
+        self.log.push_back(line);
+    }
+
+    fn apply(&mut self, update: Update) {
+        match update {
+            Update::Start(label) => self.steps.push(Step {
+                label,
+                started: Instant::now(),
+                ended: None,
+                error: None,
+            }),
+            Update::Log(line) => self.push_log(line),
+            Update::Done { label, error } => {
+                if let Some(step) = self
+                    .steps
+                    .iter_mut()
+                    .rev()
+                    .find(|s| s.ended.is_none() && s.label == label)
+                {
+                    step.ended = Some(Instant::now());
+                    step.error = error.clone();
+                }
+                if let Some(e) = error {
+                    self.push_log(format!("failed: {}: {}", label, e));
+                }
+            }
+            Update::Finish(result) => self.result = Some(result),
+        }
+    }
+
+    fn render(&self, frame: &mut Frame) {
+        let [header, steps_area, log_area, footer] = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Percentage(40),
+            Constraint::Min(5),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
+
+        let (status, color) = match &self.result {
+            None => ("running", Color::Yellow),
+            Some(Ok(_)) => ("succeeded", Color::Green),
+            Some(Err(_)) => ("failed", Color::Red),
+        };
+        let title = Line::from(vec![
+            Span::styled(" rho build ", Style::new().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(" {} ", self.project),
+                Style::new().add_modifier(Modifier::DIM),
+            ),
+            Span::styled(
+                status,
+                Style::new().fg(color).add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(title).block(Block::bordered()), header);
+
+        let visible = steps_area.height.saturating_sub(2) as usize;
+        let skip = self.steps.len().saturating_sub(visible);
+        let items: Vec<ListItem> = self
+            .steps
+            .iter()
+            .skip(skip)
+            .map(|step| self.step_item(step))
+            .collect();
+        frame.render_widget(
+            List::new(items).block(Block::bordered().title(" steps ")),
+            steps_area,
+        );
+
+        let visible = log_area.height.saturating_sub(2) as usize;
+        let skip = self.log.len().saturating_sub(visible);
+        let lines: Vec<Line> = self
+            .log
+            .iter()
+            .skip(skip)
+            .map(|l| Line::from(l.as_str()))
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines).block(Block::bordered().title(" output ")),
+            log_area,
+        );
+
+        let hint = if self.result.is_some() {
+            "press any key to exit"
+        } else {
+            "q / Esc / Ctrl+C: cancel"
+        };
+        frame.render_widget(
+            Paragraph::new(hint).style(Style::new().add_modifier(Modifier::DIM)),
+            footer,
+        );
+    }
+
+    fn step_item(&self, step: &Step) -> ListItem<'static> {
+        let (icon, color) = match (step.ended, step.error.is_some()) {
+            (None, _) => (SPINNER[self.frame % SPINNER.len()], Color::Yellow),
+            (Some(_), false) => ("✔", Color::Green),
+            (Some(_), true) => ("✘", Color::Red),
+        };
+        let end = step.ended.unwrap_or_else(Instant::now);
+        let secs = end.duration_since(step.started).as_secs_f64();
+        ListItem::new(Line::from(vec![
+            Span::styled(format!(" {} ", icon), Style::new().fg(color)),
+            Span::raw(step.label.clone()),
+            Span::styled(
+                format!("  {:.1}s", secs),
+                Style::new().add_modifier(Modifier::DIM),
+            ),
+        ]))
+    }
+}
+
+fn build_view(rx: Receiver<Update>, project: &Path) -> io::Result<Option<Result<PathBuf, String>>> {
+    let mut terminal = ratatui::init();
+    let outcome = build_loop(&mut terminal, rx, project);
+    ratatui::restore();
+    outcome
+}
+
+fn build_loop(
+    terminal: &mut DefaultTerminal,
+    rx: Receiver<Update>,
+    project: &Path,
+) -> io::Result<Option<Result<PathBuf, String>>> {
+    let mut view = BuildView::new(project);
+    loop {
+        loop {
+            match rx.try_recv() {
+                Ok(update) => view.apply(update),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if view.result.is_none() {
+                        view.result = Some(Err("build thread stopped unexpectedly".to_string()));
+                    }
+                    break;
+                }
+            }
+        }
+
+        view.frame = view.frame.wrapping_add(1);
+        terminal.draw(|frame| view.render(frame))?;
+
+        if !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        if view.result.is_some() {
+            return Ok(view.result.take());
+        }
+        let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl_c || matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
+            return Ok(None);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// No-argument command menu
+// ---------------------------------------------------------------------------
+
+struct MenuCommand {
+    name: &'static str,
+    arg: Option<&'static str>,
+    description: &'static str,
+}
+
+const COMMANDS: [MenuCommand; 4] = [
+    MenuCommand {
+        name: "build",
+        arg: None,
+        description: "Install dependencies and build the project with LLVM",
+    },
+    MenuCommand {
+        name: "index",
+        arg: None,
+        description: "Write pressINDEX/<lang>/<lib>.json member lists",
+    },
+    MenuCommand {
+        name: "sandbox",
+        arg: Some("<language>"),
+        description: "Print the sandbox path for a language",
+    },
+    MenuCommand {
+        name: "help",
+        arg: None,
+        description: "Show command-line usage",
+    },
+];
+
+/// Directories skipped while searching for projects.
+const SEARCH_SKIP_DIRS: [&str; 3] = ["target", "node_modules", "pressCACHE"];
+/// How deep below the home directory the project search descends.
+const SEARCH_MAX_DEPTH: usize = 12;
+
+/// Let the user pick a command and the project it runs in. Returns the
+/// command's arguments (command name first), or `None` to quit.
+pub fn run_menu() -> io::Result<Option<Vec<String>>> {
+    let mut terminal = ratatui::init();
+    let choice = menu_loop(&mut terminal);
+    ratatui::restore();
+    choice
+}
+
+struct Menu {
+    commands: ListState,
+    /// Directory the chosen command runs in.
+    project: PathBuf,
+    home: PathBuf,
+    /// Pending argument prompt for a command that needs one.
+    input: Option<String>,
+    /// Open project search, if any.
+    search: Option<ProjectSearch>,
+}
+
+fn menu_loop(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec<String>>> {
+    let mut commands = ListState::default();
+    commands.select(Some(0));
+    let mut menu = Menu {
+        commands,
+        project: std::env::current_dir()?,
+        home: home_dir(),
+        input: None,
+        search: None,
+    };
+
+    loop {
+        terminal.draw(|frame| draw(frame, &mut menu))?;
+
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+
+        if let Some(search) = menu.search.as_mut() {
+            match search.key(key.code) {
+                SearchStep::Continue => {}
+                SearchStep::Cancel => menu.search = None,
+                SearchStep::Pick(path) => {
+                    menu.project = path;
+                    menu.search = None;
+                }
+            }
+            continue;
+        }
+
+        let selected = menu.commands.selected().unwrap_or(0);
+
+        if menu.input.is_some() {
+            match key.code {
+                KeyCode::Esc => menu.input = None,
+                KeyCode::Backspace => {
+                    if let Some(text) = menu.input.as_mut() {
+                        text.pop();
+                    }
+                }
+                KeyCode::Char(c) => {
+                    if let Some(text) = menu.input.as_mut() {
+                        text.push(c);
+                    }
+                }
+                KeyCode::Enter => {
+                    let argument = menu.input.as_deref().unwrap_or_default().trim();
+                    if !argument.is_empty() {
+                        let mut argv = vec![COMMANDS[selected].name.to_string()];
+                        argv.extend(argument.split_whitespace().map(str::to_string));
+                        return start(&menu, argv);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
+            KeyCode::Char('/') => {
+                terminal.draw(|frame| draw_status(frame, "Searching for projects..."))?;
+                menu.search = Some(ProjectSearch::new(
+                    find_projects(&menu.home),
+                    menu.home.clone(),
+                ));
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                menu.commands.select(Some(selected.saturating_sub(1)));
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                menu.commands
+                    .select(Some((selected + 1).min(COMMANDS.len() - 1)));
+            }
+            KeyCode::Enter => {
+                let command = &COMMANDS[selected];
+                if command.arg.is_none() {
+                    return start(&menu, vec![command.name.to_string()]);
+                }
+                menu.input = Some(String::new());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Make the chosen project the working directory, then hand back the command.
+fn start(menu: &Menu, argv: Vec<String>) -> io::Result<Option<Vec<String>>> {
+    std::env::set_current_dir(&menu.project)?;
+    Ok(Some(argv))
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Every directory under `root` that directly holds a `.pressl` file or a `rho.list`.
+/// Hidden directories, symlinks and build/cache directories are not followed.
+fn find_projects(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut is_project = false;
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            if kind.is_dir() {
+                if depth < SEARCH_MAX_DEPTH && !skip_search_dir(&name) {
+                    stack.push((entry.path(), depth + 1));
+                }
+            } else if kind.is_file() && is_project_marker(&name) {
+                is_project = true;
+            }
+        }
+        if is_project {
+            found.push(dir);
+        }
+    }
+    found.sort();
+    found
+}
+
+fn is_project_marker(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.ends_with(".pressl") || n == "rho.list")
+}
+
+fn skip_search_dir(name: &OsStr) -> bool {
+    name.to_str()
+        .is_none_or(|n| n.starts_with('.') || SEARCH_SKIP_DIRS.contains(&n))
+}
+
+/// Show a path relative to the home directory as `~/...`.
+fn display_path(path: &Path, home: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// Projects whose path contains every whitespace-separated term of `query`.
+fn filter_projects<'a>(found: &'a [PathBuf], query: &str) -> Vec<&'a PathBuf> {
+    let terms: Vec<String> = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    found
+        .iter()
+        .filter(|path| {
+            let text = path.display().to_string().to_lowercase();
+            terms.iter().all(|term| text.contains(term))
+        })
+        .collect()
+}
+
+enum SearchStep {
+    Continue,
+    Cancel,
+    Pick(PathBuf),
+}
+
+struct ProjectSearch {
+    found: Vec<PathBuf>,
+    query: String,
+    state: ListState,
+    home: PathBuf,
+}
+
+impl ProjectSearch {
+    fn new(found: Vec<PathBuf>, home: PathBuf) -> Self {
+        let mut state = ListState::default();
+        state.select(Some(0));
+        ProjectSearch {
+            found,
+            query: String::new(),
+            state,
+            home,
+        }
+    }
+
+    fn key(&mut self, code: KeyCode) -> SearchStep {
+        let count = filter_projects(&self.found, &self.query).len();
+        let selected = self.state.selected().unwrap_or(0);
+        match code {
+            KeyCode::Esc => return SearchStep::Cancel,
+            KeyCode::Enter => {
+                if let Some(path) = filter_projects(&self.found, &self.query).get(selected) {
+                    return SearchStep::Pick((*path).clone());
+                }
+            }
+            KeyCode::Up => self.state.select(Some(selected.saturating_sub(1))),
+            KeyCode::Down => self
+                .state
+                .select(Some((selected + 1).min(count.saturating_sub(1)))),
+            KeyCode::Backspace => {
+                self.query.pop();
+                self.state.select(Some(0));
+            }
+            KeyCode::Char(c) => {
+                self.query.push(c);
+                self.state.select(Some(0));
+            }
+            _ => {}
+        }
+        SearchStep::Continue
+    }
+}
+
+fn draw(frame: &mut Frame, menu: &mut Menu) {
+    if let Some(search) = menu.search.as_mut() {
+        draw_search(frame, search);
+    } else {
+        draw_menu(
+            frame,
+            &mut menu.commands,
+            &menu.project,
+            &menu.home,
+            menu.input.as_deref(),
+        );
+    }
+}
+
+fn draw_status(frame: &mut Frame, text: &str) {
+    frame.render_widget(
+        Paragraph::new(text).block(Block::bordered().title(" rho ")),
+        frame.area(),
+    );
+}
+
+fn draw_menu(
+    frame: &mut Frame,
+    state: &mut ListState,
+    project: &Path,
+    home: &Path,
+    input: Option<&str>,
+) {
+    let [header, list_area, footer] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(3),
+        Constraint::Length(3),
+    ])
+    .areas(frame.area());
+
+    let header_line = Line::from(vec![
+        Span::raw("Project: "),
+        Span::styled(
+            display_path(project, home),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(header_line).block(Block::bordered().title(" rho ")),
+        header,
+    );
+
+    let items: Vec<ListItem> = COMMANDS
+        .iter()
+        .map(|c| {
+            let mut spans = vec![Span::styled(
+                format!("{:<9}", c.name),
+                Style::new().add_modifier(Modifier::BOLD),
+            )];
+            spans.push(Span::styled(
+                format!("{:<12}", c.arg.unwrap_or_default()),
+                Style::new().fg(Color::Cyan),
+            ));
+            spans.push(Span::styled(
+                c.description,
+                Style::new().add_modifier(Modifier::DIM),
+            ));
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(Block::bordered().title(" commands "))
+        .highlight_style(
+            Style::new()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::REVERSED),
+        )
+        .highlight_symbol("> ");
+    frame.render_stateful_widget(list, list_area, state);
+
+    let selected = &COMMANDS[state.selected().unwrap_or(0)];
+    let footer_line = match input {
+        Some(text) => Line::from(vec![
+            Span::styled(
+                format!("rho {} ", selected.name),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(text.to_string()),
+            Span::styled("█", Style::new().fg(Color::Cyan)),
+        ]),
+        None => Line::from("↑/↓ move   Enter run   / find project   q quit"),
+    };
+    let footer_title = if input.is_some() {
+        " Enter run · Esc cancel "
+    } else {
+        ""
+    };
+    frame.render_widget(
+        Paragraph::new(footer_line).block(Block::bordered().title(footer_title)),
+        footer,
+    );
+}
+
+fn draw_search(frame: &mut Frame, search: &mut ProjectSearch) {
+    let [header, list_area, footer] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(3),
+        Constraint::Length(3),
+    ])
+    .areas(frame.area());
+
+    let matches = filter_projects(&search.found, &search.query);
+    let title = format!(" find project · {} found ", matches.len());
+    let query_line = Line::from(vec![
+        Span::styled("Search: ", Style::new().add_modifier(Modifier::BOLD)),
+        Span::raw(search.query.clone()),
+        Span::styled("█", Style::new().fg(Color::Cyan)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(query_line).block(Block::bordered().title(title)),
+        header,
+    );
+
+    let items: Vec<ListItem> = if matches.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "no projects match (.pressl files or rho.list)",
+            Style::new().add_modifier(Modifier::DIM),
+        )))]
+    } else {
+        matches
+            .iter()
+            .map(|p| ListItem::new(Line::from(display_path(p, &search.home))))
+            .collect()
+    };
+    let list = List::new(items)
+        .block(Block::bordered().title(" projects "))
+        .highlight_style(
+            Style::new()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::REVERSED),
+        )
+        .highlight_symbol("> ");
+    frame.render_stateful_widget(list, list_area, &mut search.state);
+
+    frame.render_widget(
+        Paragraph::new("type to filter   ↑/↓ move   Enter choose   Esc back")
+            .block(Block::bordered()),
+        footer,
+    );
+}

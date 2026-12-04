@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// A language known to the press ecosystem.
@@ -35,6 +36,10 @@ pub struct LanguageDef {
     /// TOML field name: `tool`.
     #[serde(default, rename = "tool")]
     pub tool_check: Option<String>,
+    /// System packages that provide the toolchain, keyed by package manager
+    /// (`apt`, `dnf`, `zypper`, `pacman`). TOML keys: `pkg_<manager>`.
+    #[serde(default)]
+    pub toolchain_packages: BTreeMap<String, String>,
 
     /// Backend kind for the future shim (`engine` = embedded in-process,
     /// `process` = persistent worker, `wasm` = wasmtime guest). Only `python`
@@ -96,6 +101,7 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
     let mut manager: Option<String> = None;
     let mut install: Option<String> = None;
     let mut tool: Option<String> = None;
+    let mut toolchain_packages: BTreeMap<String, String> = BTreeMap::new();
     let mut backend: Option<String> = None;
     let mut import_t: Option<String> = None;
     let mut shim: Option<String> = None;
@@ -121,6 +127,9 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
             "manager" => manager = Some(parse_string(v, lineno)?),
             "install" => install = Some(parse_string(v, lineno)?),
             "tool" => tool = Some(parse_string(v, lineno)?),
+            k if k.starts_with("pkg_") => {
+                toolchain_packages.insert(k[4..].to_string(), parse_string(v, lineno)?);
+            }
             "backend" => backend = Some(parse_string(v, lineno)?),
             "import_t" => import_t = Some(parse_string(v, lineno)?),
             "shim" => shim = Some(parse_string(v, lineno)?),
@@ -140,6 +149,7 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
         manager,
         install_command_template: install,
         tool_check: tool,
+        toolchain_packages,
         backend,
         import_t,
         shim,
@@ -279,6 +289,7 @@ pub fn resolve_language_in(languages: &[LanguageDef], key: &str) -> Result<Langu
         manager: None,
         install_command_template: None,
         tool_check: None,
+        toolchain_packages: BTreeMap::new(),
         backend: None,
         import_t: None,
         shim: None,
