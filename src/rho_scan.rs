@@ -7,78 +7,78 @@
 use crate::ecosystem::RhoEntry;
 use crate::expr::Expr;
 
-/// Parenthesis balance of one source line, ignoring parentheses inside string
-/// literals. Used only to group physical lines into one parseable statement.
-fn paren_delta(line: &str) -> i32 {
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut escaped = false;
-    for c in line.chars() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match c {
-            '"' => in_string = true,
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            _ => {}
-        }
-    }
-    depth
-}
-
 /// Parse every statement in `text` with the real press parser and collect the
 /// `Expr::Steal` nodes in the resulting AST. Statements are grouped by paren
 /// balance, so a `steal()` split across lines is seen as one expression, and
 /// comments are skipped before parsing.
 pub fn collect_steals_from_text(text: &str) -> Result<Vec<RhoEntry>, String> {
     let mut out = Vec::new();
-    let mut stmt = String::new();
-    let mut depth = 0i32;
+    for expr in parse_statements(text)? {
+        collect_steals(&expr, &mut out);
+    }
+    Ok(out)
+}
 
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if !stmt.is_empty() {
-            stmt.push('\n');
-        }
-        stmt.push_str(line);
-        depth += paren_delta(line);
-        if depth < 0 {
-            return Err("unbalanced ) in source".to_string());
-        }
-        if depth > 0 {
-            continue;
-        }
+/// Whether a real foreign-call AST node targets the built-in UI backend.
+/// This deliberately uses the parser rather than searching source text.
+pub fn source_uses_press_ui(text: &str) -> Result<bool, String> {
+    Ok(parse_statements(text)?.iter().any(expr_uses_press_ui))
+}
 
-        let source = stmt.trim();
+fn parse_statements(text: &str) -> Result<Vec<Expr>, String> {
+    let mut expressions = Vec::new();
+    for source in crate::parser::logical_lines(text) {
         let mut env = crate::parser::Environment {
             variables: std::collections::HashMap::new(),
             functions: std::collections::HashMap::new(),
         };
         let (expr, _) = if source.starts_with("def ") {
-            crate::parser::parse_def(source, 0, &mut env)
+            crate::parser::parse_def(&source, 0, &mut env)
         } else {
-            crate::parser::parse_expr(source, 0)
+            crate::parser::parse_expr(&source, 0)
         }
         .map_err(|e| format!("parse error: {}", e))?;
-        collect_steals(&expr, &mut out);
-        stmt.clear();
+        expressions.push(expr);
     }
+    Ok(expressions)
+}
 
-    if depth != 0 {
-        return Err("unbalanced ( at end of source".to_string());
+fn expr_uses_press_ui(expr: &Expr) -> bool {
+    match expr {
+        Expr::ForeignCall { language, args, .. } => {
+            crate::abi::is_press_ui(language) || args.iter().any(expr_uses_press_ui)
+        }
+        Expr::FunctionDef(_, _, body) => expr_uses_press_ui(body),
+        Expr::Let { bindings, body } => {
+            bindings.iter().any(|binding| {
+                binding.default.as_ref().is_some_and(expr_uses_press_ui)
+            }) || expr_uses_press_ui(body)
+        }
+        Expr::IfCond(condition, then_branch, else_branch) => {
+            expr_uses_press_ui(condition)
+                || expr_uses_press_ui(then_branch)
+                || else_branch.as_deref().is_some_and(expr_uses_press_ui)
+        }
+        Expr::Loop { condition, body } => {
+            expr_uses_press_ui(condition) || expr_uses_press_ui(body)
+        }
+        Expr::Try { body, handler } => expr_uses_press_ui(body) || expr_uses_press_ui(handler),
+        Expr::Block(items) => items.iter().any(expr_uses_press_ui),
+        Expr::FunctionCall(_, args) => args.iter().any(expr_uses_press_ui),
+        Expr::Neg(inner) | Expr::Return(inner) => expr_uses_press_ui(inner),
+        Expr::BinaryOp { left, right, .. } => {
+            expr_uses_press_ui(left) || expr_uses_press_ui(right)
+        }
+        Expr::Update { value, .. } => expr_uses_press_ui(value),
+        Expr::Import { functions, .. } => functions.values().any(|f| expr_uses_press_ui(&f.body)),
+        Expr::Steal { .. }
+        | Expr::Use { .. }
+        | Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Boolean(_)
+        | Expr::Null
+        | Expr::Variable(_) => false,
     }
-    Ok(out)
 }
 
 /// Walk the parsed AST and collect every `Steal` node, including ones nested

@@ -695,7 +695,7 @@ impl<'ctx> Codegen<'ctx> {
     // ---- Compilation -------------------------------------------------------
 
     pub fn compile_entry(&mut self, source: &str) -> Result<(), String> {
-        let lines: Vec<&str> = source.lines().collect();
+        let lines = crate::parser::logical_lines(source);
         let mut body_lines: Vec<Expr> = Vec::new();
         let mut fn_defs: Vec<(String, Vec<String>, Expr)> = Vec::new();
         for line in &lines {
@@ -775,6 +775,12 @@ impl<'ctx> Codegen<'ctx> {
             }
             let kind = self.infer_kind(body, &env);
             self.function_returns.insert(name.clone(), kind);
+        }
+        for (_, _, body) in &fn_defs {
+            validate_press_ui_runs(body, &fn_defs, &self.function_returns)?;
+        }
+        for expr in &body_lines {
+            validate_press_ui_runs(expr, &fn_defs, &self.function_returns)?;
         }
         for (name, params, _) in &fn_defs {
             self.declare_function(name, params)?;
@@ -1374,7 +1380,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.import_stack.push(canonical);
                 let source = std::fs::read_to_string(&module_path)
                     .map_err(|e| format!("failed to read module '{}': {}", module, e))?;
-                for line in source.lines() {
+                for line in crate::parser::logical_lines(&source) {
                     let line = line.trim();
                     if line.is_empty() || line.starts_with('#') || !line.starts_with("def ") {
                         continue;
@@ -3015,6 +3021,101 @@ impl<'ctx> Codegen<'ctx> {
         self.builder
             .build_call(self.printf, &[s.as_pointer_value().into()], "pf")
             .unwrap();
+    }
+}
+
+/// Check literal `run("view")@pressUI` callbacks while their definitions and
+/// return representations are known. Dynamic names remain a runtime lookup.
+fn validate_press_ui_runs(
+    expr: &Expr,
+    definitions: &[(String, Vec<String>, Expr)],
+    returns: &HashMap<String, ReprKind>,
+) -> Result<(), String> {
+    if let Expr::ForeignCall {
+        function,
+        args,
+        language,
+    } = expr
+    {
+        if crate::abi::is_press_ui(language) && function == "run" {
+            if args.len() > 1 {
+                return Err("pressUI run() accepts zero arguments or one view name".to_string());
+            }
+            if let Some(Expr::String(view)) = args.first() {
+                let Some((_, params, _)) = definitions.iter().find(|(name, _, _)| name == view) else {
+                    return Err(format!("pressUI view `{}` is not defined", view));
+                };
+                if !params.is_empty() {
+                    return Err(format!("pressUI view `{}` must take zero arguments", view));
+                }
+                if returns.get(view) == Some(&ReprKind::Num) {
+                    return Err(format!(
+                        "pressUI view `{}` must contain at least one UI call (numeric-only functions use a different ABI)",
+                        view
+                    ));
+                }
+            }
+        }
+    }
+
+    match expr {
+        Expr::FunctionDef(_, _, body) | Expr::Return(body) | Expr::Neg(body) => {
+            validate_press_ui_runs(body, definitions, returns)
+        }
+        Expr::Let { bindings, body } => {
+            for binding in bindings {
+                if let Some(default) = &binding.default {
+                    validate_press_ui_runs(default, definitions, returns)?;
+                }
+            }
+            validate_press_ui_runs(body, definitions, returns)
+        }
+        Expr::IfCond(condition, then_branch, else_branch) => {
+            validate_press_ui_runs(condition, definitions, returns)?;
+            validate_press_ui_runs(then_branch, definitions, returns)?;
+            if let Some(else_branch) = else_branch {
+                validate_press_ui_runs(else_branch, definitions, returns)?;
+            }
+            Ok(())
+        }
+        Expr::Loop { condition, body } => {
+            validate_press_ui_runs(condition, definitions, returns)?;
+            validate_press_ui_runs(body, definitions, returns)
+        }
+        Expr::Try { body, handler } => {
+            validate_press_ui_runs(body, definitions, returns)?;
+            validate_press_ui_runs(handler, definitions, returns)
+        }
+        Expr::Block(items) => {
+            for item in items {
+                validate_press_ui_runs(item, definitions, returns)?;
+            }
+            Ok(())
+        }
+        Expr::FunctionCall(_, args) | Expr::ForeignCall { args, .. } => {
+            for arg in args {
+                validate_press_ui_runs(arg, definitions, returns)?;
+            }
+            Ok(())
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            validate_press_ui_runs(left, definitions, returns)?;
+            validate_press_ui_runs(right, definitions, returns)
+        }
+        Expr::Update { value, .. } => validate_press_ui_runs(value, definitions, returns),
+        Expr::Import { functions, .. } => {
+            for function in functions.values() {
+                validate_press_ui_runs(&function.body, definitions, returns)?;
+            }
+            Ok(())
+        }
+        Expr::Steal { .. }
+        | Expr::Use { .. }
+        | Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Boolean(_)
+        | Expr::Null
+        | Expr::Variable(_) => Ok(()),
     }
 }
 

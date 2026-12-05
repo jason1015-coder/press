@@ -1,5 +1,5 @@
 use press::ecosystem::{LanguageDef, RhoEntry, RhoList};
-use press::rho_scan::collect_steals_from_text;
+use press::rho_scan::{collect_steals_from_text, source_uses_press_ui};
 use rayon::prelude::*;
 mod rho_ui;
 
@@ -779,6 +779,64 @@ fn build_shim(
     Ok(object)
 }
 
+/// Locate the Rust static runtime built beside the toolchain. An override is
+/// useful for packaged installations whose lib/ directory is separate from
+/// the rho executable.
+fn locate_pressui_staticlib() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PRESS_UI_STATICLIB").map(PathBuf::from) {
+        return path.is_file().then_some(path);
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(directory) = exe.parent() {
+            candidates.push(directory.join("libpressui.a"));
+            candidates.push(directory.join("deps/libpressui.a"));
+        }
+    }
+    // Packaged installations keep the runtime outside the binary directory.
+    candidates.push(PathBuf::from("/usr/lib/presslang/libpressui.a"));
+    candidates.push(PathBuf::from("/usr/local/lib/presslang/libpressui.a"));
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"));
+    candidates.push(checkout.join("target/debug/libpressui.a"));
+    candidates.push(checkout.join("target/release/libpressui.a"));
+    if let Some(path) = candidates.into_iter().find(|path| path.is_file()) {
+        return Some(path);
+    }
+
+    // Some Cargo build-dir layouts retain hashed outputs instead of hard-
+    // linking the final staticlib into target/<profile>/. Search only this
+    // crate's artifact directory and prefer the most recently built archive.
+    let mut roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(directory) = exe.parent() {
+            roots.push(directory.join("build/pressui"));
+        }
+    }
+    roots.push(checkout.join("target/debug/build/pressui"));
+    roots.push(checkout.join("target/release/build/pressui"));
+    let mut archives = Vec::new();
+    for root in roots {
+        let Ok(hashes) = fs::read_dir(root) else { continue };
+        for hash in hashes.flatten() {
+            let directory = hash.path().join("out");
+            let Ok(files) = fs::read_dir(directory) else { continue };
+            for file in files.flatten() {
+                let path = file.path();
+                let is_archive = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("libpressui") && name.ends_with(".a"));
+                if is_archive {
+                    let modified = file.metadata().and_then(|m| m.modified()).ok();
+                    archives.push((modified, path));
+                }
+            }
+        }
+    }
+    archives.sort_by(|a, b| b.0.cmp(&a.0));
+    archives.into_iter().next().map(|(_, path)| path)
+}
+
 fn build_with_llvm(
     progress: &rho_ui::Progress,
     root: &Path,
@@ -792,6 +850,17 @@ fn build_with_llvm(
 
     let source = std::fs::read_to_string(entry)
         .map_err(|e| format!("failed to read {}: {}", entry.display(), e))?;
+
+    let uses_press_ui = source_uses_press_ui(&source)
+        .map_err(|e| format!("failed to inspect pressUI calls: {}", e))?;
+    let pressui_staticlib = if uses_press_ui {
+        Some(locate_pressui_staticlib().ok_or_else(|| {
+            "pressUI is built in, but libpressui.a is missing; run `cargo build -p pressui` \
+             or set PRESS_UI_STATICLIB to its installed path".to_string()
+        })?)
+    } else {
+        None
+    };
 
     let ll = root.join("press.ll");
     progress.step("Generate LLVM IR", || {
@@ -845,9 +914,27 @@ fn build_with_llvm(
         }
     }
 
+    if let Some(staticlib) = pressui_staticlib {
+        progress.log(format!("linking built-in pressUI runtime: {}", staticlib.display()));
+        objects.push(staticlib);
+    }
+
     // Some distros build gcc with PIE enabled by default; `-no-pie` keeps the
     // link working on both PIE-default and non-PIE-default toolchains.
-    let link_args = vec!["-O2", "-pthread", "-no-pie"];
+    let mut link_args = vec!["-O2", "-pthread", "-no-pie"];
+    if uses_press_ui {
+        // run("view") resolves the compiled zero-argument press function by
+        // symbol name on each app startup. Static Rust runtimes also need the
+        // platform libraries normally supplied by rustc's final link step.
+        link_args.extend([
+            "-Wl,--export-dynamic",
+            "-Wl,--undefined=press_shim_pressui",
+            "-ldl",
+            "-lm",
+            "-lrt",
+            "-lutil",
+        ]);
+    }
     progress.step("Link executable (gcc)", || {
         let gcc = progress
             .run(

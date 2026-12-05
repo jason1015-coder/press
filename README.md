@@ -51,6 +51,62 @@ Running `rho` with no arguments in a terminal opens a menu listing `build`, `ind
 
 In a terminal, `rho build` shows a progress view: each stage has a spinner, then a ✔ or ✘ with its duration, and the output of the running install or compile command streams into a log pane. Non-terminal runs (such as CI) print the same stages as plain text.
 
+## pressUI
+
+pressUI is the built-in declarative desktop UI backend. It uses `egui` for
+input and layout and `egui-wgpu` for the crystal surface shader. The runtime is
+built and packaged with the compiler and `rho`: projects that use `@pressUI`
+are detected from the parsed source, and `rho build` links `libpressui.a`
+automatically.
+
+A UI is a zero-argument view function. The function is declarative: it
+describes the current frame, while the runtime preserves control state between
+frames.
+
+```press
+def view()(
+  (
+    background(9, 14, 28, 0.96)@pressUI,
+    panel("main", 32, 28, 780, 520, 34, 58, 96, 0.58)@pressUI,
+    heading("pressUI", 68, 58, 420, 48, 210, 230, 255, 0.95)@pressUI,
+    label("Declarative crystal glass", 70, 108, 420, 32, 150, 185, 220, 0.72)@pressUI,
+    button("ok", "Continue", 70, 180, 190, 52, 42, 126, 190, 0.72)@pressUI
+  )
+)
+
+window("pressUI", 860, 600)@pressUI
+run("view")@pressUI
+```
+
+Coordinates are `(x, y, width, height)` in egui points. Colors are
+`(red, green, blue, alpha)`, with RGB channels from `0..=255` and alpha from
+`0..=1`. The last four color arguments may be omitted from elements that
+inherit the current theme color.
+
+| Function | Purpose |
+|----------|---------|
+| `window(title, width, height)` | Configure the native application window |
+| `background(r, g, b, a)` | Set the transparent application backdrop |
+| `theme(r, g, b, a)` | Set the default element color |
+| `panel(id, x, y, w, h, rgba)` | Add a crystal glass panel |
+| `heading(text, x, y, w, h, rgba)` | Add a large title |
+| `label(text, x, y, w, h, rgba)` | Add body text |
+| `number(value, x, y, w, h, rgba)` | Add formatted numeric text |
+| `button(id, text, x, y, w, h, rgba)` | Add a button; returns its click state |
+| `text_input(id, initial, x, y, w, h, rgba)` | Add an editable text field |
+| `slider(id, initial, min, max, x, y, w, h, rgba)` | Add a numeric slider |
+| `checkbox(id, text, initial, x, y, w, h, rgba)` | Add a checkbox |
+| `progress(value, x, y, w, h, rgba)` | Add a progress indicator (`0..=1`) |
+| `separator(x, y, w, h, rgba)` | Add a separator rule |
+| `store(key, value)` / `load(key, default)` | Persist numeric state |
+| `run("view")` | Start the UI event loop |
+| `quit()` | Close the application |
+
+Interactive surfaces have four outward-sloping crystal facets. The WGSL shader
+refracts a directional light field through each facet, with slight per-channel
+dispersion, so opposite edges bend light in opposing directions. The complete
+example lives in [`example/pressui/`](example/pressui/).
+
 ## Language syntax
 
 The expression subset is small:

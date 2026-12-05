@@ -1,6 +1,74 @@
 use crate::expr::{BinOp, Expr, LetBinding, Value};
 use std::collections::HashMap;
 
+/// Split source into complete logical expressions. Most press expressions fit
+/// on one line, while definitions and UI views may span several lines. Parentheses
+/// inside strings and comments do not affect the balance.
+pub fn logical_lines(source: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut pending: Option<String> = None;
+    let mut depth = 0i32;
+
+    for raw_line in source.lines() {
+        let line = raw_line.trim();
+        if let Some(current) = pending.as_mut() {
+            current.push('\n');
+            current.push_str(line);
+            depth += paren_delta(line);
+            if depth <= 0 {
+                logical.push(pending.take().expect("pending definition exists"));
+                depth = 0;
+            }
+            continue;
+        }
+
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line_depth = paren_delta(line);
+        if line_depth > 0 {
+            pending = Some(line.to_string());
+            depth = line_depth;
+        } else {
+            logical.push(line.to_string());
+        }
+    }
+
+    if let Some(remaining) = pending {
+        logical.push(remaining);
+    }
+    logical
+}
+
+/// Parentheses opened minus closed on one line, ignoring quoted text and
+/// comments. This is deliberately lexical rather than a full parser because it
+/// only decides where a logical expression ends.
+fn paren_delta(line: &str) -> i32 {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for byte in line.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'#' => break,
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
 pub fn parse_num(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     let bytes = i.as_bytes();
     let mut end = pos;
@@ -43,36 +111,42 @@ pub fn parse_num(i: &str, pos: usize) -> Result<(Expr, usize), String> {
 }
 
 pub fn parse_str(i: &str, pos: usize) -> Result<(Expr, usize), String> {
-    if pos >= i.len() || i.chars().nth(pos) != Some('"') {
+    let bytes = i.as_bytes();
+    if pos >= bytes.len() || bytes[pos] != b'"' {
         return Err("Expected string".to_string());
     }
-    let mut end = pos + 1;
+    let mut cursor = pos + 1;
     let mut result = String::new();
-    while end < i.len() {
-        let c = i.chars().nth(end).ok_or("Short input")?;
-        if c == '"' {
-            end += 1;
-            break;
-        }
-        if c == '\\' {
-            end += 1;
-            if end < i.len() {
-                let e = i.chars().nth(end).ok_or("Bad esc")?;
-                match e {
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'"' => return Ok((Expr::String(result), cursor + 1)),
+            b'\\' => {
+                cursor += 1;
+                let Some(escaped) = i[cursor..].chars().next() else {
+                    return Err("Bad escape in string".to_string());
+                };
+                match escaped {
                     'n' => result.push('\n'),
                     't' => result.push('\t'),
                     '\\' => result.push('\\'),
                     '"' => result.push('\"'),
-                    _ => result.push(e),
+                    _ => result.push(escaped),
                 }
+                cursor += escaped.len_utf8();
             }
-            end += 1;
-        } else {
-            result.push(c);
-            end += 1;
+            _ => {
+                // `cursor` is a byte offset, so advance by the encoded width.
+                // Advancing by one byte here used to split UTF-8 characters.
+                let character = i[cursor..]
+                    .chars()
+                    .next()
+                    .ok_or("Bad UTF-8 in string")?;
+                result.push(character);
+                cursor += character.len_utf8();
+            }
         }
     }
-    Ok((Expr::String(result), end))
+    Err("Unterminated string".to_string())
 }
 
 fn parse_bool(i: &str, pos: usize, exp: &str) -> Result<(Expr, usize), String> {
@@ -690,22 +764,22 @@ pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
 pub fn parse_expr(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     if i[pos..].starts_with("let")
         && (i.len() == pos + 3
-            || i.chars().nth(pos + 3) == Some(' ')
-            || i.chars().nth(pos + 3) == Some('('))
+            || i.as_bytes().get(pos + 3) == Some(&b' ')
+            || i.as_bytes().get(pos + 3) == Some(&b'('))
     {
         return parse_let(i, pos);
     }
     if i[pos..].starts_with("if")
         && (i.len() == pos + 2
-            || i.chars().nth(pos + 2) == Some(' ')
-            || i.chars().nth(pos + 2) == Some('('))
+            || i.as_bytes().get(pos + 2) == Some(&b' ')
+            || i.as_bytes().get(pos + 2) == Some(&b'('))
     {
         return parse_if(i, pos);
     }
     if i[pos..].starts_with("loop")
         && (i.len() == pos + 4
-            || i.chars().nth(pos + 4) == Some(' ')
-            || i.chars().nth(pos + 4) == Some('('))
+            || i.as_bytes().get(pos + 4) == Some(&b' ')
+            || i.as_bytes().get(pos + 4) == Some(&b'('))
     {
         return parse_loop(i, pos);
     }
@@ -722,7 +796,11 @@ pub fn parse_expr(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         return parse_return(i, pos);
     }
     if i[pos..].starts_with("@")
-        && (i.len() == pos + 1 || i.chars().nth(pos + 1).is_some_and(|c| c.is_whitespace()))
+        && (i.len() == pos + 1
+            || i[pos + 1..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace))
     {
         return Err("unexpected @ language without a preceding call".to_string());
     }
@@ -733,7 +811,8 @@ pub fn parse_expr(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     {
         return parse_try(i, pos);
     }
-    if i[pos..].starts_with("update") && (i.len() == pos + 6 || i.chars().nth(pos + 6) == Some(' '))
+    if i[pos..].starts_with("update")
+        && (i.len() == pos + 6 || i.as_bytes().get(pos + 6) == Some(&b' '))
     {
         return parse_update(i, pos);
     }
@@ -755,16 +834,15 @@ fn parse_primary(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         let mut depth = 1usize;
         let mut p = pos + 1;
         while p < i.len() && depth > 0 {
-            match i.chars().nth(p) {
-                Some('(') => depth += 1,
-                Some(')') => {
+            match i.as_bytes()[p] {
+                b'(' => depth += 1,
+                b')' => {
                     depth -= 1;
                     if depth == 0 {
                         break;
                     }
                 }
-                Some(_) => {}
-                None => break,
+                _ => {}
             }
             p += 1;
         }
@@ -842,16 +920,15 @@ fn parse_call_after_target(first: Expr, name_end: usize, i: &str) -> Result<(Exp
     let mut depth = 1usize;
     let mut p = 1;
     while p < after.len() && depth > 0 {
-        match after.chars().nth(p) {
-            Some('(') => depth += 1,
-            Some(')') => {
+        match after.as_bytes()[p] {
+            b'(' => depth += 1,
+            b')' => {
                 depth -= 1;
                 if depth == 0 {
                     break;
                 }
             }
-            Some(_) => {}
-            None => break,
+            _ => {}
         }
         p += 1;
     }
@@ -1034,16 +1111,15 @@ pub fn parse_return(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     let mut depth = 1usize;
     let mut p = 0;
     while p < r.len() && depth > 0 {
-        match r.chars().nth(p) {
-            Some('(') => depth += 1,
-            Some(')') => {
+        match r.as_bytes()[p] {
+            b'(' => depth += 1,
+            b')' => {
                 depth -= 1;
                 if depth == 0 {
                     break;
                 }
             }
-            Some(_) => {}
-            None => break,
+            _ => {}
         }
         p += 1;
     }

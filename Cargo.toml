@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "pressui"]
+default-members = [".", "pressui"]
+
 [package]
 name = "press"
 version = "0.1.0"

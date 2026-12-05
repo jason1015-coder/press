@@ -26,6 +26,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'src/**'
+      - 'pressui/**'
       - 'vendor/**'
       - 'build.rs'
   pull_request:
@@ -36,6 +37,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'src/**'
+      - 'pressui/**'
       - 'vendor/**'
       - 'build.rs'
   workflow_dispatch:
@@ -80,6 +82,7 @@ jobs:
         run: |
           chmod +x target/release/presslang target/release/rho
           ls -la target/release/presslang target/release/rho
+          ls -la target/release/libpressui.a
           test "$(cat target/release/press-binaries.commit)" = "$GITHUB_SHA" \
             || { echo "downloaded compiler was not built from $GITHUB_SHA"; exit 1; }
           target/release/rho help
@@ -118,9 +121,25 @@ jobs:
           path: example/press
           retention-days: 7
 
+      # pressUI is built into the toolchain: `rho build` links the bundled
+      # egui-wgpu runtime into applications that call `@pressUI`. The runner
+      # has no display, so the app runs its view once in headless mode.
+      - name: Build the pressUI example
+        working-directory: example/pressui
+        run: |
+          ../../target/release/rho build
+          test -f press.ll && test -x press
+
+      - name: Run the pressUI example (headless)
+        working-directory: example/pressui
+        env:
+          PRESS_UI_HEADLESS: '1'
+        run: ./press
+
       - name: Show build artifacts
         if: always()
         shell: bash
         working-directory: example
         run: |
           ls -la press.ll press.s press rho.list pressCACHE || true
+          ls -la pressui/press.ll pressui/press pressui/rho.list 2>/dev/null || true
